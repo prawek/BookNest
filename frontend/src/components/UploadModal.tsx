@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { CheckCircle2, FileText, Link2, UploadCloud, X } from 'lucide-react'
 
 const ACCEPT = '.txt,.md,.markdown,.epub,.docx,.pdf'
+const EXAMPLE_URL = 'https://ilibrary.ru/text/463/p.1/index.html'
 
 type ImportMode = 'file' | 'url'
 
@@ -109,9 +110,9 @@ export default function UploadModal({
             </div>
             <label className="url-field">
               <span>URL</span>
-              <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://lib.ru/.../book.txt" autoFocus inputMode="url" />
+              <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder={EXAMPLE_URL} autoFocus inputMode="url" />
             </label>
-            <div className="url-example">Например: <code>https://lib.ru/INPROZ/KAMU/postoronnij.txt</code></div>
+            <div className="url-example">Например: <a href={EXAMPLE_URL} target="_blank" rel="noreferrer"><code>{EXAMPLE_URL}</code></a></div>
           </div>
         )}
 

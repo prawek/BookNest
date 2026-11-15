@@ -1,3 +1,5 @@
+import asyncio
+import io
 import os
 import unittest
 from unittest.mock import patch
@@ -5,13 +7,14 @@ from unittest.mock import patch
 os.environ["DATABASE_URL"] = "sqlite://"
 
 import httpx
+from ebooklib import epub
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from backend.app.database import Base, get_db
-from backend.app.main import app
+from backend.app.main import _download_public_book, app
 from backend.app.parser import ParseError, parse_book
 
 
@@ -105,6 +108,128 @@ class BookParserTests(unittest.TestCase):
         self.assertEqual(chapters[0]["title"], "Начало")
         self.assertEqual(chapters[0]["text"], "Посвящается моим друзьям.")
 
+    def test_libru_textshare_edition_keeps_parts_and_recovers_truncated_words(self):
+        html = LIBRU_HTML.replace("OCR: Test fixture", "OCR: TextShare").replace(
+            '<ul><a name=4></a><h2>V</h2></ul>',
+            '<ul><h2>* ЧАСТЬ II *</h2></ul><ul><h2>I</h2></ul>',
+        ).replace(
+            "На этом наша встреча закончилась.",
+            "Я jnkea`kq. Некуда deb`r|q. Вдруг p`gd`kq хохот. Я qnqr`bkk план.\n     СТОП!",
+        )
+        book = parse_book("postoronnij.txt", html.encode("koi8-r"))
+        self.assertEqual([c["title"] for c in book["chapters"]], ["ЧАСТЬ I · I", "ЧАСТЬ I · II", "ЧАСТЬ II · I"])
+        self.assertEqual(book["chapters"][-1]["text"], "Я колебался. Некуда деваться. Вдруг раздался хохот. Я составлял план.\n\nСТОП!")
+
+    def test_libru_word_export_removes_control_markers_and_keeps_paragraphs(self):
+        text = (
+            " \x14Название книги\x15\r\n --------------------\r\n Перевод. OCR: Test--------------------\r\n"
+            " \x14I\x15\r\n Первый абзац.\r\n Второй абзац.\r\n \x14II\x15\r\n Последний абзац."
+        )
+        book = parse_book("book.txt_Ascii.txt", text.encode("cp1251"), "windows-1251")
+        self.assertEqual(book["title"], "Название книги")
+        self.assertEqual([c["title"] for c in book["chapters"]], ["I", "II"])
+        self.assertEqual(book_text(book), "Первый абзац.\n\nВторой абзац.\n\nПоследний абзац.")
+
+    def test_epub_keeps_short_chapters_and_respects_reading_order(self):
+        ebook = epub.EpubBook()
+        ebook.set_identifier("short")
+        ebook.set_title("Короткая книга")
+        ebook.set_language("ru")
+        section = epub.EpubHtml(title="Глава", file_name="chapter.xhtml", lang="ru")
+        section.set_content("<h1>Глава</h1><p>Полу<em>тон</em>, точка.</p><p>Конец.</p>")
+        preface = epub.EpubHtml(title="Предисловие", file_name="preface.xhtml", lang="ru")
+        preface.set_content("<h1>Предисловие</h1><p>Для читателей.</p>")
+        ebook.add_item(section)
+        ebook.add_item(preface)
+        ebook.add_item(epub.EpubNcx())
+        ebook.spine = [preface, section]
+        output = io.BytesIO()
+        epub.write_epub(output, ebook)
+        book = parse_book("short.epub", output.getvalue())
+        self.assertEqual([c["title"] for c in book["chapters"]], ["Предисловие", "Глава"])
+        paragraphs = [paragraph.strip() for paragraph in book["chapters"][1]["text"].split("\n\n")]
+        self.assertEqual(paragraphs, ["Глава", "Полутон, точка.", "Конец."])
+
+    def test_plain_text_keeps_uppercase_prose_and_literal_html(self):
+        text = 'Посвящение.\n\nГлава 1\n\nМетка <body> напечатана в книге.\n\nНЕ ВХОДИТЬ\n\nДверь закрылась.\n\nКОНЕЦ'
+        book = parse_book("book.txt", text.encode())
+        self.assertEqual([c["title"] for c in book["chapters"]], ["Начало", "Глава 1"])
+        self.assertEqual(book["chapters"][1]["text"], text.split("\n\nГлава 1\n\n")[1])
+
+    def test_markdown_examples_do_not_trigger_html_or_chapter_parsing(self):
+        code = "\n".join(["````markdown", "```html", "<body>Текст</body>", "```", "## Внутри примера", "````"])
+        text = f"    indented()\n\nКороткое вступление.\n\n# Документ\n\n{code}\n\n## Дальше\n\nТекст."
+        book = parse_book("guide.md", text.encode(), source_url="https://example.org/guide.md")
+        self.assertEqual([c["title"] for c in book["chapters"]], ["Начало", "Документ", "Дальше"])
+        self.assertEqual(book["chapters"][0]["text"], "    indented()\n\nКороткое вступление.")
+        self.assertEqual(book["chapters"][1]["text"], code)
+
+    def test_unrelated_page_keeps_content_around_vk_and_telegram_markup(self):
+        html = """<!doctype html><html><body><article><h1>Статья о соцсетях</h1>
+        <p>Начало статьи.</p><div class="article_view"><p>Пример VK.</p></div>
+        <div class="tgme_widget_message" data-post="example/1">
+        <p class="tgme_widget_message_text">Пример Telegram.</p></div><p>Конец статьи.</p>
+        </article></body></html>"""
+        book = parse_book("article.txt", html.encode(), source_url="https://example.org/catalog/article")
+        self.assertEqual(book_text(book), "Начало статьи.\n\nПример VK.\n\nПример Telegram.\n\nКонец статьи.")
+
+    def test_ilibrary_reader_imports_book_paragraphs_and_rejects_catalog_card(self):
+        html = """<!doctype html><html><body><div>Каталог</div><div id="text">
+          <div id="thdr">Навигация</div><div class="author">Антон Чехов</div><h1>Хамелеон</h1>
+          <z>Первый <em>абзац</em>.</z><z>Второй абзац.</z></div><div>Статистика сайта</div></body></html>"""
+        url = "https://ilibrary.ru/text/463/p.1/index.html"
+        book = parse_book("index.txt", html.encode("cp1251"), "windows-1251", source_url=url)
+        self.assertEqual(book["title"], "Хамелеон")
+        self.assertEqual(book["author"], "Антон Чехов")
+        self.assertEqual(book_text(book), "Первый *абзац*.\n\nВторой абзац.")
+        index = '<html><body><div id="text"><h1>Хамелеон</h1><a href="/text/463/p.1/index.html">Читать</a></div></body></html>'
+        with self.assertRaisesRegex(ParseError, "карточка издания"):
+            parse_book("index.txt", index.encode(), source_url="https://ilibrary.ru/text/463/index.html")
+
+    def test_feb_html_with_script_before_document_preserves_the_text(self):
+        html = """<script src="/navigation.js"></script>
+        <html><head><meta name="title" content="Хамелеон"><meta name="author" content="Чехов А. П."></head>
+        <body><div id="prose"><span class="page">53</span><p>Первый абзац.</p><p>Второй абзац.</p></div></body></html>"""
+        book = parse_book("story.txt", html.encode("cp1251"), "windows-1251", source_url="https://feb-web.ru/story.htm?cmd=2")
+        self.assertEqual((book["title"], book["author"]), ("Хамелеон", "Чехов А. П."))
+        self.assertEqual(book_text(book), "Первый абзац.\n\nВторой абзац.")
+
+    def test_unicode_bytes_are_not_reinterpreted_as_legacy_cyrillic(self):
+        text = "\n\n".join(["An update — “new” • Good morning!"] * 80)
+        for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32"):
+            with self.subTest(encoding=encoding):
+                self.assertEqual(book_text(parse_book("book.txt", text.encode(encoding), "windows-1251")), text)
+
+    def test_telegraph_article_scope_preserves_byline_and_omits_report_dialog(self):
+        html = """<html><body>
+        <main class="tl_article"><header><h1>Заголовок</h1></header>
+          <article class="tl_article_content"><h1>Заголовок<br></h1>
+            <address><a href="/author">Автор</a></address>
+            <p>Первые <em>слова</em>.</p><p><a href="/details">Подробности</a></p>
+          </article><button>Редактировать</button></main>
+        <main class="tl_report_popup"><h2>Report content on this page</h2></main>
+        </body></html>"""
+        book = parse_book("post.txt", html.encode(), source_url="https://telegra.ph/post")
+        self.assertEqual(book["title"], "Заголовок")
+        self.assertEqual(book["author"], "Автор")
+        self.assertEqual(book_text(book), "Первые *слова*.\n\n[Подробности](https://telegra.ph/details)")
+
+    def test_xhtml_library_page_uses_document_title_for_numbered_chapter(self):
+        html = """<?xml version="1.0" encoding="utf-8"?>
+        <html xmlns="http://www.w3.org/1999/xhtml"><head><title>Книга — глава I</title></head>
+        <body><div>Каталог библиотеки</div><main><article>
+          <h2>I</h2><p>Строка с иллюстрацией.</p><p><img src="picture.jpg" alt="Рисунок" /></p>
+        </article></main><div>Другие книги</div></body></html>"""
+        book = parse_book("chapter-1.txt", html.encode(), source_url="https://example.org/library/chapter-1")
+        self.assertEqual(book["title"], "Книга — глава I")
+        self.assertEqual(book["chapters"][0]["title"], "I")
+        self.assertEqual(book_text(book), "Строка с иллюстрацией.\n\n![Рисунок](https://example.org/library/picture.jpg)")
+
+    def test_telegram_preview_without_public_content_is_rejected(self):
+        html = '<html><body><div class="tgme_page_wrap">View in Telegram</div></body></html>'
+        with self.assertRaisesRegex(ParseError, "В Telegram нет доступного текста"):
+            parse_book("post.txt", html.encode())
+
     def test_html_without_libru_wrapper_keeps_content_and_omits_page_controls(self):
         html = "<html><head><title>Название страницы</title></head><body><nav>Меню</nav><form><select><option>Выбор</option></select></form><h1>Название книги</h1><h2>I</h2><p>Текст первой главы.</p><h2>V</h2><p>Текст пятой главы.</p><footer>Подвал</footer></body></html>"
         book = parse_book("book.txt", html.encode("utf-8"))
@@ -188,3 +313,91 @@ class BookImportApiTests(unittest.TestCase):
             "file": ("postoronnij.txt", LIBRU_HTML.encode("koi8-r"), "text/plain"),
         })
         self.assert_clean_book(response)
+
+    def test_file_download_can_follow_an_immediate_refresh_for_the_same_resource(self):
+        url = "https://example.org/books/book.epub"
+        direct_url = f"{url}?source=download"
+        contents = b"PK\x03\x04content"
+
+        def serve(request):
+            if str(request.url) == url:
+                return httpx.Response(200, headers={"content-type": "text/html"}, text=(
+                    '<html><head><meta http-equiv="refresh" content="0; url=/books/book.epub?source=download"></head></html>'
+                ))
+            self.assertEqual(str(request.url), direct_url)
+            return httpx.Response(200, headers={"content-type": "application/epub+zip"}, content=contents)
+
+        async_client = httpx.AsyncClient
+        with patch("backend.app.main._validate_public_url") as validate, patch(
+            "backend.app.main.httpx.AsyncClient",
+            side_effect=lambda **kwargs: async_client(transport=httpx.MockTransport(serve), **kwargs),
+        ):
+            self.assertEqual(asyncio.run(_download_public_book(url)), ("book.epub", contents, None, direct_url))
+        self.assertEqual([call.args[0] for call in validate.call_args_list], [url, direct_url])
+
+    def test_telegram_permalinks_fetch_the_public_post_body(self):
+        widget_url = "https://t.me/example/42?embed=1"
+        html = """<html><body><div class="tgme_widget_message" data-post="example/42">
+          <div class="tgme_widget_message_owner_name">Новости</div>
+          <div class="tgme_widget_message_text"><b>Привет!</b><br>— Новость 👋</div>
+          <a class="tgme_widget_message_photo_wrap" style="background-image:url('https://example.org/photo.jpg')"></a>
+          <div>123 views</div>
+        </div></body></html>"""
+
+        def serve(request):
+            self.assertEqual(str(request.url), widget_url)
+            return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
+
+        async_client = httpx.AsyncClient
+        transport = httpx.MockTransport(serve)
+        with patch("backend.app.main._validate_public_url"), patch(
+            "backend.app.main.httpx.AsyncClient", side_effect=lambda **kwargs: async_client(transport=transport, **kwargs),
+        ):
+            for url in ("https://t.me/example/42", "https://t.me/s/example/42"):
+                with self.subTest(url=url):
+                    response = self.client.post("/api/books/import-url", json={"url": url})
+                    self.assertEqual(response.status_code, 201, response.text)
+                    book = response.json()
+                    self.assertEqual(book["title"], "Новости · Пост №42")
+                    self.assertEqual(book["author"], "Новости")
+                    self.assertEqual(book_text(book), "**Привет!**  \n— Новость 👋\n\n![](https://example.org/photo.jpg)")
+                    self.assertEqual(self.client.get(f'/api/books/{book["id"]}').json(), book)
+
+    def test_vk_import_keeps_article_formatting_after_redirect(self):
+        url = "https://m.vk.ru/@example-story"
+        article_url = "https://vk.ru/stories/@example-story"
+        html = """<html><head><title>VK</title></head><body>
+        <div>Open the app</div><div class="articleView__content">
+        <div class="article article_view article_mobile">
+          <h1>A short <em>story</em> [1]<span class="article_anchor_button">Copy link</span></h1>
+          <div class="article__info_line">VK community · 26 Jan 2020</div>
+          <p>— Look at the <strong>red</strong> door.</p>
+          <p>— It costs $5, <em>really</em>.<br>Are you sure?</p>
+          <p>A word<wbr>break and a <a href="notes (1)">note</a>.</p>
+        </div>
+        </div><div>Share or subscribe</div></body></html>"""
+
+        def serve(request):
+            if str(request.url) == url:
+                return httpx.Response(302, headers={"location": article_url})
+            self.assertEqual(str(request.url), article_url)
+            return httpx.Response(200, text=html, headers={"content-type": "text/html; charset=utf-8"})
+
+        async_client = httpx.AsyncClient
+        transport = httpx.MockTransport(serve)
+        with patch("backend.app.main._validate_public_url"), patch(
+            "backend.app.main.httpx.AsyncClient", side_effect=lambda **kwargs: async_client(transport=transport, **kwargs),
+        ):
+            response = self.client.post("/api/books/import-url", json={"url": url})
+
+        self.assertEqual(response.status_code, 201, response.text)
+        book = response.json()
+        self.assertEqual(book["title"], "A short story [1]")
+        self.assertEqual(book["chapters"], [{
+            "title": "A short story [1]",
+            "format": "markdown",
+            "text": "— Look at the **red** door.\n\n"
+                    "— It costs \\$5, *really*.  \nAre you sure?\n\n"
+                    "A wordbreak and a [note](https://vk.ru/stories/notes%20%281%29).",
+        }])
+        self.assertEqual(self.client.get(f'/api/books/{book["id"]}').json(), book)

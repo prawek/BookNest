@@ -10,6 +10,7 @@ import socket
 
 import httpx
 import edge_tts
+from bs4 import BeautifulSoup
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,7 +21,7 @@ from sqlalchemy.orm import Session
 
 from .database import Base, engine, get_db
 from .models import Book, Bookmark, Preference, ReadingProgress
-from .parser import ParseError, parse_book, repair_legacy_russian_mojibake
+from .parser import TELEGRAM_HOSTS, ParseError, parse_book, repair_legacy_russian_mojibake
 from .schemas import (
     BookmarkIn,
     BookmarkOut,
@@ -133,12 +134,37 @@ def _filename_from_url(url: str, content_type: str) -> str:
     return f"{stem or 'book'}{suffix}"[:500]
 
 
-async def _download_public_book(url: str) -> tuple[str, bytes, str | None]:
+def _file_refresh_url(url: str, data: bytes) -> str | None:
+    # Some download links return an HTML interstitial before serving the same file.
+    soup = BeautifulSoup(data, "html.parser")
+    refresh = soup.select_one('meta[http-equiv="refresh" i][content]')
+    match = re.fullmatch(r"\s*0\s*;\s*url\s*=\s*(.+?)\s*", refresh["content"], re.I) if refresh else None
+    if match is None:
+        return None
+    try:
+        target = urlparse(urljoin(url, match.group(1).strip("\"'")))
+    except ValueError:
+        return None
+    current = urlparse(url)
+    if target.query != current.query and target._replace(query="", fragment="") == current._replace(query="", fragment=""):
+        return target._replace(fragment="").geturl()
+    return None
+
+
+async def _download_public_book(url: str) -> tuple[str, bytes, str | None, str]:
     current = url
     headers = {"User-Agent": "BookNest/1.2 (+book importer)", "Accept": "text/plain,text/html,application/pdf,application/epub+zip,application/octet-stream,*/*;q=0.5"}
     async with httpx.AsyncClient(timeout=URL_TIMEOUT, headers=headers) as client:
         for _ in range(URL_MAX_REDIRECTS + 1):
             _validate_public_url(current)
+            parsed = urlparse(current)
+            if parsed.hostname in TELEGRAM_HOSTS:
+                post = re.fullmatch(r"/(?:s/)?([A-Za-z0-9_]+/[0-9]+)/?", unquote(parsed.path))
+                if post:
+                    embed_url = f"https://t.me/{post.group(1)}?embed=1"
+                    if embed_url != current:
+                        current = embed_url
+                        _validate_public_url(current)
             try:
                 async with client.stream("GET", current, follow_redirects=False) as response:
                     if response.status_code in {301, 302, 303, 307, 308}:
@@ -161,17 +187,27 @@ async def _download_public_book(url: str) -> tuple[str, bytes, str | None]:
                         if total > 20 * 1024 * 1024:
                             raise HTTPException(status_code=413, detail="Файл по ссылке больше 20 МБ")
                         chunks.append(chunk)
+                    data = b"".join(chunks)
+                    media = content_type.partition(";")[0].strip().lower()
+                    if media in {"text/html", "application/xhtml+xml"} and Path(filename).suffix.lower() in {".pdf", ".docx", ".epub"}:
+                        refresh_url = _file_refresh_url(current, data)
+                        if refresh_url is None:
+                            raise HTTPException(status_code=400, detail="По ссылке открывается веб-страница. Вставьте прямой адрес файла.")
+                        current = refresh_url
+                        continue
                     charset_match = re.search(r"charset\s*=\s*[\"']?\s*([a-zA-Z0-9._-]+)", content_type, flags=re.I)
                     encoding_hint = charset_match.group(1) if charset_match else None
-                    return filename, b"".join(chunks), encoding_hint
+                    return filename, data, encoding_hint, current
             except httpx.HTTPError as exc:
                 raise HTTPException(status_code=400, detail="Не удалось скачать книгу по ссылке") from exc
     raise HTTPException(status_code=400, detail="Слишком много перенаправлений по ссылке")
 
 
-def _create_book_from_bytes(filename: str, data: bytes, db: Session, encoding_hint: str | None = None) -> Book:
+def _create_book_from_bytes(
+    filename: str, data: bytes, db: Session, encoding_hint: str | None = None, *, source_url: str | None = None,
+) -> Book:
     try:
-        parsed = parse_book(filename, data, encoding_hint=encoding_hint)
+        parsed = parse_book(filename, data, encoding_hint=encoding_hint, source_url=source_url)
     except ParseError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -280,8 +316,8 @@ async def upload_book(file: Annotated[UploadFile, File(...)], db: Session = Depe
 
 @app.post("/api/books/import-url", response_model=BookDetail, status_code=201)
 async def import_book_url(payload: UrlImportIn, db: Session = Depends(get_db)):
-    filename, data, encoding_hint = await _download_public_book(str(payload.url))
-    return detail_out(_create_book_from_bytes(filename, data, db, encoding_hint=encoding_hint))
+    filename, data, encoding_hint, source_url = await _download_public_book(str(payload.url))
+    return detail_out(_create_book_from_bytes(filename, data, db, encoding_hint=encoding_hint, source_url=source_url))
 
 
 @app.get("/api/books/{book_id}", response_model=BookDetail)
