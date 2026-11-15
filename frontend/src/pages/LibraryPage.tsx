@@ -1,17 +1,20 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { BookOpen, Clock3, Grid2X2, Library, MoreHorizontal, Plus, Search, SlidersHorizontal, Trash2, Pencil, X } from 'lucide-react'
-import AppearanceControl from '../components/AppearanceControl'
+import { BookOpen, Clock3, Download, Grid2X2, Library, MoreHorizontal, Plus, Search, Settings2, SlidersHorizontal, Trash2, Pencil, X } from 'lucide-react'
+import ReaderSettingsPanel from '../components/ReaderSettingsPanel'
 import UploadModal from '../components/UploadModal'
 import { api } from '../lib/api'
 import type { BookSummary } from '../lib/types'
 import { estimateMinutes, formatDuration, progressPercent } from '../lib/text'
+import { useAppearance } from '../lib/theme'
 
 export default function LibraryPage() {
   const navigate = useNavigate()
+  const { settings, setSettings } = useAppearance()
   const [books, setBooks] = useState<BookSummary[]>([])
   const [loading, setLoading] = useState(true)
   const [uploadOpen, setUploadOpen] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<'recent' | 'title' | 'progress'>('recent')
   const [editing, setEditing] = useState<BookSummary | null>(null)
@@ -20,6 +23,14 @@ export default function LibraryPage() {
 
   const load = () => api.books().then(setBooks).catch((e) => setError(e.message)).finally(() => setLoading(false))
   useEffect(() => { load() }, [])
+  useEffect(() => {
+    if (!settingsOpen) return
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSettingsOpen(false)
+    }
+    window.addEventListener('keydown', closeOnEscape)
+    return () => window.removeEventListener('keydown', closeOnEscape)
+  }, [settingsOpen])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -54,14 +65,14 @@ export default function LibraryPage() {
   }
 
   return (
-    <div className="library-shell">
+    <div className={`library-shell font-${settings.fontFamily}`}>
       <header className="site-header">
         <a className="brand" href="/" aria-label="BookNest">
           <span className="brand-mark"><BookOpen size={20} /></span>
           <span>BookNest</span>
         </a>
         <div className="header-actions">
-          <AppearanceControl compact />
+          <button className="btn ghost compact library-settings-toggle" onClick={() => setSettingsOpen((open) => !open)} aria-label="Настройки" aria-expanded={settingsOpen} aria-controls="appearance-settings"><Settings2 size={18} /><span>Настройки</span></button>
           <button className="btn primary compact" onClick={() => setUploadOpen(true)}><Plus size={17} /> Добавить книгу</button>
         </div>
       </header>
@@ -112,6 +123,7 @@ export default function LibraryPage() {
                       <button className="card-menu-btn" onClick={(e) => { e.stopPropagation(); setMenu(menu === book.id ? null : book.id) }}><MoreHorizontal size={19} /></button>
                       {menu === book.id && (
                         <div className="card-menu" onClick={(e) => e.stopPropagation()}>
+                          <a href={api.bookPdfUrl(book.id)} download onClick={() => setMenu(null)}><Download size={15} /> Скачать PDF</a>
                           <button onClick={() => { setEditing(book); setMenu(null) }}><Pencil size={15} /> Изменить</button>
                           <button className="danger" onClick={() => remove(book)}><Trash2 size={15} /> Удалить</button>
                         </div>
@@ -136,6 +148,8 @@ export default function LibraryPage() {
         )}
       </main>
 
+      <ReaderSettingsPanel open={settingsOpen} settings={settings} onChange={setSettings} onClose={() => setSettingsOpen(false)} inReader={false} />
+      {settingsOpen && <button className="panel-scrim" onClick={() => setSettingsOpen(false)} aria-label="Закрыть панель" />}
       <UploadModal open={uploadOpen} onClose={() => setUploadOpen(false)} onUpload={upload} onImportUrl={importUrl} />
       {editing && <EditBookModal book={editing} onClose={() => setEditing(null)} onSaved={(updated) => { setBooks((prev) => prev.map((b) => b.id === updated.id ? updated : b)); setEditing(null) }} />}
     </div>

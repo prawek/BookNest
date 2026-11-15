@@ -1,8 +1,9 @@
 import { AlignJustify, AlignLeft, Minus, Plus, X } from 'lucide-react'
+import { useEffect, useId, useRef } from 'react'
 import type { ReaderSettings } from '../lib/types'
 import AppearanceControl from './AppearanceControl'
 import { useAppearance } from '../lib/theme'
-import { PAGE_THEMES } from '../lib/appearance'
+import { MAX_READER_FONT_SIZE, MIN_READER_FONT_SIZE, PAGE_THEMES } from '../lib/appearance'
 
 const FONTS: { key: ReaderSettings['fontFamily']; name: string; sample: string }[] = [
   { key: 'literata', name: 'Книжный', sample: 'Aa' },
@@ -17,24 +18,34 @@ export default function ReaderSettingsPanel({
   settings,
   onChange,
   onClose,
+  inReader = true,
 }: {
   open: boolean
   settings: ReaderSettings
   onChange: (next: ReaderSettings) => void
   onClose: () => void
+  inReader?: boolean
 }) {
   const { resolvedTheme } = useAppearance()
+  const headingId = useId()
+  const closeRef = useRef<HTMLButtonElement>(null)
   const themes = PAGE_THEMES.filter((theme) => theme.mode === resolvedTheme)
   const set = <K extends keyof ReaderSettings>(key: K, value: ReaderSettings[K]) => onChange({ ...settings, [key]: value })
 
+  useEffect(() => {
+    if (!open) return
+    const trigger = document.activeElement
+    closeRef.current?.focus({ preventScroll: true })
+    return () => {
+      if (trigger instanceof HTMLElement && trigger.getClientRects().length) trigger.focus({ preventScroll: true })
+    }
+  }, [open])
+
   return (
-    <aside className={`reader-panel settings-panel ${open ? 'open' : ''}`} aria-hidden={!open}>
+    <aside id="appearance-settings" className={`reader-panel settings-panel ${open ? 'open' : ''}`} role="dialog" aria-labelledby={headingId} aria-hidden={!open}>
       <div className="panel-head">
-        <div>
-          <span className="eyebrow">Вид страницы</span>
-          <h3>Настройки чтения</h3>
-        </div>
-        <button className="icon-btn" onClick={onClose} aria-label="Закрыть настройки"><X size={18} /></button>
+        <h3 id={headingId}>{inReader ? 'Настройки чтения' : 'Настройки'}</h3>
+        <button ref={closeRef} className="icon-btn" onClick={onClose} aria-label="Закрыть настройки"><X size={18} /></button>
       </div>
 
       <div className="settings-scroll">
@@ -58,14 +69,21 @@ export default function ReaderSettingsPanel({
           <label>Шрифт</label>
           <div className="font-grid">
             {FONTS.map((font) => (
-              <button key={font.key} className={`font-choice ${settings.fontFamily === font.key ? 'active' : ''} font-${font.key}`} onClick={() => set('fontFamily', font.key)}>
-                <b>{font.sample}</b><span>{font.name}</span>
+              <button key={font.key} className={`font-choice ${settings.fontFamily === font.key ? 'active' : ''} font-${font.key}`} aria-pressed={settings.fontFamily === font.key} onClick={() => set('fontFamily', font.key)}>
+                <b aria-hidden="true">{font.sample}</b><span>{font.name}</span>
               </button>
             ))}
           </div>
         </div>
 
-        <SettingStepper label="Размер текста" value={`${settings.fontSize}px`} onMinus={() => set('fontSize', Math.max(14, settings.fontSize - 1))} onPlus={() => set('fontSize', Math.min(34, settings.fontSize + 1))} />
+        <div className="setting-section stepper-row">
+          <label>Размер текста</label>
+          <div className="stepper">
+            <button aria-label="Уменьшить размер текста" disabled={settings.fontSize <= MIN_READER_FONT_SIZE} onClick={() => set('fontSize', Math.max(MIN_READER_FONT_SIZE, settings.fontSize - 1))}><Minus size={15} /></button>
+            <output>{settings.fontSize} px</output>
+            <button aria-label="Увеличить размер текста" disabled={settings.fontSize >= MAX_READER_FONT_SIZE} onClick={() => set('fontSize', Math.min(MAX_READER_FONT_SIZE, settings.fontSize + 1))}><Plus size={15} /></button>
+          </div>
+        </div>
 
         <div className="setting-section slider-setting">
           <div className="setting-label"><label>Межстрочный интервал</label><output>{settings.lineHeight.toFixed(2)}</output></div>
@@ -95,20 +113,11 @@ export default function ReaderSettingsPanel({
           </div>
         </div>
 
-        <div className="setting-section toggle-row">
+        {inReader && <div className="setting-section toggle-row">
           <div><label>Режим фокусировки</label><span>Скрывает лишние элементы во время чтения</span></div>
           <button className={`toggle ${settings.focusMode ? 'on' : ''}`} onClick={() => set('focusMode', !settings.focusMode)} role="switch" aria-checked={settings.focusMode} aria-label="Режим фокусировки"><i /></button>
-        </div>
+        </div>}
       </div>
     </aside>
-  )
-}
-
-function SettingStepper({ label, value, onMinus, onPlus }: { label: string; value: string; onMinus: () => void; onPlus: () => void }) {
-  return (
-    <div className="setting-section stepper-row">
-      <label>{label}</label>
-      <div className="stepper"><button onClick={onMinus}><Minus size={15} /></button><output>{value}</output><button onClick={onPlus}><Plus size={15} /></button></div>
-    </div>
   )
 }

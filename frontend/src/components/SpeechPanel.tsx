@@ -2,32 +2,14 @@ import { Pause, Play, RotateCcw, Sparkles, Volume2, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import { api } from '../lib/api'
-import { alignSpeechBoundaries, collectSpeechChunks, firstVisibleSpeechElement, NarrationBuffer, speechWordAt } from '../lib/speech'
-import type { TimedSpeechWord } from '../lib/speech'
+import { alignSpeechBoundaries, bufferedSpeech, collectSpeechChunks, firstVisibleSpeechElement, NarrationBuffer, SPEECH_LOOKAHEAD, speechWordAt } from '../lib/speech'
+import type { SpeechChunk, TimedSpeechWord } from '../lib/speech'
 import type { TtsVoice } from '../lib/types'
 
 type SpeechStatus = 'idle' | 'loading' | 'speaking' | 'paused'
 type StartMode = 'beginning' | 'visible' | 'selected'
-type PreparedAudio = { audio: HTMLAudioElement; url: string }
-const FIRST_CHUNK_LENGTH = 240
-const CHUNK_LENGTH = 600
-const PREFETCH_CHUNKS = 2
-
-function prepareAudio(blob: Blob): PreparedAudio {
-  const url = URL.createObjectURL(blob)
-  const audio = new Audio()
-  audio.preload = 'auto'
-  audio.src = url
-  audio.load()
-  return { audio, url }
-}
-
-function releaseAudio({ audio, url }: PreparedAudio) {
-  audio.pause()
-  audio.removeAttribute('src')
-  audio.load()
-  URL.revokeObjectURL(url)
-}
+const FIRST_CHUNK_LENGTH = 480
+const CHUNK_LENGTH = 1200
 
 export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, onPickStart }: {
   open: boolean
@@ -65,7 +47,6 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
   const rateRef = useRef(rate)
   const bufferRef = useRef<NarrationBuffer | null>(null)
   if (!bufferRef.current) bufferRef.current = new NarrationBuffer((text, voice, signal) => api.ttsNarration(text, voice, 1, signal))
-  const preparedRef = useRef(new Set<PreparedAudio>())
 
   const selectedVoice = voices.find((voice) => voice.id === voiceId) || voices[0]
 
@@ -127,12 +108,11 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     wordsRef.current = []
     setHighlighted([])
     const audio = audioRef.current
-    if (audio) {
+    if (audio && objectUrlRef.current) {
       audio.onplaying = audio.onpause = audio.ontimeupdate = audio.onseeked = audio.onended = audio.onerror = null
       audio.pause()
       audio.removeAttribute('src')
       audio.load()
-      audioRef.current = null
     }
     finishCurrentRef.current?.()
     finishCurrentRef.current = null
@@ -147,8 +127,6 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     abortRef.current?.abort()
     abortRef.current = null
     clearAudio()
-    preparedRef.current.forEach(releaseAudio)
-    preparedRef.current.clear()
     if (!preserveSynthesis) bufferRef.current?.cancelPending()
   }
 
@@ -166,8 +144,7 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     bufferRef.current!.cancelPending()
     const from = startMode === 'visible' ? firstVisibleSpeechElement(contentRef.current) : startMode === 'selected' ? startElement : null
     if (startMode !== 'beginning' && !from) return
-    // Warm the following fragments too, so the short opener doesn't outrun synthesis.
-    const chunks = collectSpeechChunks(contentRef.current, CHUNK_LENGTH, from, FIRST_CHUNK_LENGTH, PREFETCH_CHUNKS + 1)
+    const chunks = collectSpeechChunks(contentRef.current, CHUNK_LENGTH, from, FIRST_CHUNK_LENGTH, SPEECH_LOOKAHEAD)
     chunks.forEach((chunk) => { void bufferRef.current!.load(chunk.text, selectedVoice.id).catch(() => undefined) })
   }, [open, selectedVoice?.id, startMode, startElement, contentRef])
 
@@ -217,19 +194,23 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     }
   }, [picking, contentRef, onOpen])
 
-  const playAudio = async (prepared: PreparedAudio, token: number, words: TimedSpeechWord[] = [], onProgress?: (fraction: number) => void) => {
+  const playAudio = async (blob: Blob, token: number, words: TimedSpeechWord[] = [], onProgress?: (fraction: number) => void) => {
     if (token !== runRef.current) return
-    clearAudio()
     wordsRef.current = words
-    const { audio, url } = prepared
-    preparedRef.current.delete(prepared)
-    objectUrlRef.current = url
+    // Keep autoplay permission on the same player across fragment changes.
+    const audio = audioRef.current ??= new Audio()
+    objectUrlRef.current = URL.createObjectURL(blob)
+    audio.preload = 'auto'
+    audio.src = objectUrlRef.current
     audio.playbackRate = rateRef.current
     audio.preservesPitch = true
-    audioRef.current = audio
     await new Promise<void>((resolve, reject) => {
       finishCurrentRef.current = resolve
-      audio.onplaying = () => { setStatus('speaking'); followAudio() }
+      audio.onplaying = () => {
+        setStatus('speaking')
+        setError(onProgress && !words.length ? 'Сервис не вернул метки слов. Чтение продолжится без подсветки.' : '')
+        followAudio()
+      }
       audio.onpause = () => { cancelFrame(); syncHighlight() }
       audio.onseeked = syncHighlight
       audio.ontimeupdate = () => {
@@ -238,7 +219,15 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
       }
       audio.onended = () => { cancelFrame(); setHighlighted([]); finishCurrentRef.current = null; resolve() }
       audio.onerror = () => { finishCurrentRef.current = null; reject(new Error('Не удалось воспроизвести аудио')) }
-      audio.play().catch(reject)
+      audio.play().catch((error) => {
+        if (token !== runRef.current) return
+        if (error instanceof DOMException && error.name === 'NotAllowedError') {
+          setStatus('paused')
+          setError('Браузер ждёт подтверждения. Нажмите «Продолжить».')
+        } else {
+          reject(error)
+        }
+      })
     })
     if (token === runRef.current) clearAudio()
   }
@@ -256,40 +245,23 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     setProgress(0)
     setPreviewing(false)
     const token = runRef.current
+    const controller = new AbortController()
+    abortRef.current = controller
     setError('')
     setStatus('loading')
     const totalLength = chunks.reduce((sum, chunk) => sum + chunk.text.length, 0)
     let completedLength = 0
-    const pending = new Map<number, Promise<{ prepared: PreparedAudio; words: TimedSpeechWord[] }>>()
-    const prepare = (index: number) => {
-      if (index >= chunks.length || pending.has(index)) return
-      const chunk = chunks[index]
-      const promise = bufferRef.current!.load(chunk.text, selectedVoice.id).then((narration) => {
-        if (token !== runRef.current) throw new DOMException('Playback cancelled', 'AbortError')
-        const prepared = prepareAudio(narration.blob)
-        preparedRef.current.add(prepared)
-        return { prepared, words: alignSpeechBoundaries(chunk, narration.boundaries) }
-      })
-      void promise.catch(() => undefined)
-      pending.set(index, promise)
-    }
+    const load = (chunk: SpeechChunk) => bufferRef.current!.load(chunk.text, selectedVoice.id)
     try {
-      for (let index = 0; index <= PREFETCH_CHUNKS; index += 1) prepare(index)
-      for (let index = 0; index < chunks.length; index += 1) {
+      for await (const { chunk, narration } of bufferedSpeech(chunks, load, controller.signal)) {
         if (token !== runRef.current) return
-        setStatus('loading')
-        const chunk = chunks[index]
-        const { prepared, words } = await pending.get(index)!
-        pending.delete(index)
-        if (token !== runRef.current) return
-        // Keep two fragments synthesized and preloaded ahead of playback.
-        prepare(index + PREFETCH_CHUNKS)
-        if (!words.length) setError('Сервис не вернул метки слов. Чтение продолжится без подсветки.')
-        await playAudio(prepared, token, words,
+        const words = alignSpeechBoundaries(chunk, narration.boundaries)
+        await playAudio(narration.blob, token, words,
           (fraction) => setProgress(Math.round(((completedLength + fraction * chunk.text.length) / totalLength) * 100)))
         if (token !== runRef.current) return
         completedLength += chunk.text.length
         setProgress(Math.round((completedLength / totalLength) * 100))
+        setStatus('loading')
       }
       if (token === runRef.current) setStatus('idle')
     } catch (e) {
@@ -307,8 +279,7 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     if (!audio) return
     if (status === 'paused') {
       const token = runRef.current
-      audio.play().then(() => { if (token === runRef.current) setStatus('speaking') })
-        .catch(() => { if (token === runRef.current) setError('Не удалось продолжить воспроизведение') })
+      audio.play().catch(() => { if (token === runRef.current) setError('Не удалось продолжить воспроизведение') })
     } else if (status === 'speaking') {
       audio.pause()
       setStatus('paused')
@@ -328,8 +299,7 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
       const phrase = /ru-RU/.test(selectedVoice.id) ? 'Здравствуйте. Так звучит выбранный голос в BookNest.' : 'Hello. This is the selected BookNest reading voice.'
       const blob = await api.ttsAudio(phrase, selectedVoice.id, 1, controller.signal)
       if (token !== runRef.current) return
-      setStatus('speaking')
-      await playAudio(prepareAudio(blob), token)
+      await playAudio(blob, token)
       if (token === runRef.current) setStatus('idle')
     } catch (e) {
       if (token !== runRef.current) return

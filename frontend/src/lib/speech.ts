@@ -125,6 +125,39 @@ export function narrationBlob(base64: string): Blob {
 
 export type BufferedNarration = { blob: Blob; boundaries: TtsWordBoundary[] }
 
+export const SPEECH_LOOKAHEAD = 3
+
+export async function* bufferedSpeech<T>(
+  chunks: SpeechChunk[], load: (chunk: SpeechChunk) => Promise<T>, signal: AbortSignal,
+): AsyncGenerator<{ chunk: SpeechChunk; narration: T }> {
+  const pending = new Map<number, Promise<T>>()
+  const preload = (index: number) => {
+    if (index >= chunks.length) return
+    const request = load(chunks[index])
+    // Let playback reach this fragment before surfacing a prefetch error.
+    void request.catch(() => undefined)
+    pending.set(index, request)
+  }
+
+  signal.throwIfAborted()
+  for (let index = 0; index < SPEECH_LOOKAHEAD; index += 1) preload(index)
+  // Give the opening fragment a ready successor. If prefetch fails, the
+  // opening can still play while the next fragment is requested again.
+  await Promise.all([pending.get(0), pending.get(1)?.catch(() => undefined)])
+  for (const [index, chunk] of chunks.entries()) {
+    signal.throwIfAborted()
+    const request = pending.get(index)!
+    const narration = await (index === 0 ? request : request.catch(() => {
+      signal.throwIfAborted()
+      return load(chunk)
+    }))
+    signal.throwIfAborted()
+    pending.delete(index)
+    preload(index + SPEECH_LOOKAHEAD)
+    yield { chunk, narration }
+  }
+}
+
 // Reuse synthesis while opening the panel, starting playback and restarting.
 // Bound memory to a small window rather than retaining an entire audiobook.
 export class NarrationBuffer {

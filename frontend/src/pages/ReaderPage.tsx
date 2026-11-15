@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import {
-  ArrowLeft, Bookmark as BookmarkIcon, ChevronLeft, ChevronRight, Expand, List,
+  ArrowLeft, Bookmark as BookmarkIcon, ChevronLeft, ChevronRight, Download, Expand, List,
   Search, Settings2, Trash2, X, BookOpen, Clock3, Keyboard, Check, PanelLeftClose, Volume2, Minimize2, Shrink
 } from 'lucide-react'
 import ReaderSettingsPanel from '../components/ReaderSettingsPanel'
@@ -13,6 +13,7 @@ import { api } from '../lib/api'
 import type { Bookmark, BookDetail, ReaderSettings } from '../lib/types'
 import { estimateMinutes, formatDuration, progressPercent, splitParagraphs } from '../lib/text'
 import { useAppearance } from '../lib/theme'
+import { MAX_READER_FONT_SIZE, MIN_READER_FONT_SIZE } from '../lib/appearance'
 import { currentFullscreenElement, enterFullscreen, leaveFullscreen } from '../lib/fullscreen'
 
 type SideTab = 'contents' | 'bookmarks' | 'search'
@@ -40,10 +41,11 @@ export default function ReaderPage() {
   const [savedPulse, setSavedPulse] = useState(false)
   const [speechOpen, setSpeechOpen] = useState(false)
   const [nativeFullscreen, setNativeFullscreen] = useState(() => Boolean(currentFullscreenElement()))
-  const [expanded, setExpanded] = useState(false)
+  const [expanded, setExpanded] = useState<'off' | 'focus' | 'panel'>('off')
   const [fullscreenBusy, setFullscreenBusy] = useState(false)
   const [displayError, setDisplayError] = useState('')
-  const isFullscreen = nativeFullscreen || expanded
+  const isFullscreen = nativeFullscreen || expanded !== 'off'
+  const focusActive = settings.focusMode || expanded === 'focus'
   const closePanels = useCallback(() => {
     setSpeechOpen(false)
     setSideOpen(false)
@@ -51,12 +53,11 @@ export default function ReaderPage() {
   }, [])
   const exitFocus = useCallback(() => {
     closePanels()
-    setExpanded(false)
-    setSettings((s) => ({ ...s, focusMode: false }))
-  }, [closePanels, setSettings])
+    setExpanded((mode) => mode === 'focus' ? 'panel' : mode)
+    if (settings.focusMode) setSettings((s) => ({ ...s, focusMode: false }))
+  }, [closePanels, settings.focusMode, setSettings])
   const applySettings = (next: ReaderSettings) => {
     if (next.focusMode && !settings.focusMode) closePanels()
-    if (!next.focusMode && settings.focusMode) setExpanded(false)
     setSettings(next)
   }
   const toggleFullscreen = async () => {
@@ -67,13 +68,13 @@ export default function ReaderPage() {
       if (currentFullscreenElement()) {
         if (!await leaveFullscreen()) setDisplayError('Не удалось выйти из полного экрана. Попробуйте ещё раз.')
         setNativeFullscreen(Boolean(currentFullscreenElement()))
-      } else if (expanded) {
-        setExpanded(false)
+      } else if (expanded !== 'off') {
+        setExpanded('off')
       } else {
         closePanels()
         const entered = await enterFullscreen(document.documentElement)
         setNativeFullscreen(entered)
-        setExpanded(!entered)
+        setExpanded(entered ? 'off' : 'focus')
       }
     } finally {
       setFullscreenBusy(false)
@@ -83,23 +84,13 @@ export default function ReaderPage() {
     const sync = () => {
       const active = Boolean(currentFullscreenElement())
       setNativeFullscreen(active)
-      if (active) setExpanded(false)
-    }
-    const fallback = () => {
-      if (!currentFullscreenElement()) {
-        setNativeFullscreen(false)
-        setExpanded(true)
-      }
+      if (active) setExpanded('off')
     }
     document.addEventListener('fullscreenchange', sync)
     document.addEventListener('webkitfullscreenchange', sync)
-    document.addEventListener('fullscreenerror', fallback)
-    document.addEventListener('webkitfullscreenerror', fallback)
     return () => {
       document.removeEventListener('fullscreenchange', sync)
       document.removeEventListener('webkitfullscreenchange', sync)
-      document.removeEventListener('fullscreenerror', fallback)
-      document.removeEventListener('webkitfullscreenerror', fallback)
     }
   }, [])
   const openSpeech = useCallback(() => setSpeechOpen(true), [])
@@ -175,18 +166,21 @@ export default function ReaderPage() {
       if (e.key === 'ArrowLeft') changeChapter(chapterIndex - 1)
       if (e.key === 'ArrowRight') changeChapter(chapterIndex + 1)
       if (e.key.toLowerCase() === 'f') {
-        closePanels()
-        setSettings((s) => ({ ...s, focusMode: !s.focusMode }))
+        if (focusActive) exitFocus()
+        else {
+          closePanels()
+          setSettings((s) => ({ ...s, focusMode: true }))
+        }
       }
-      if (e.key === '+' || e.key === '=') setSettings((s) => ({ ...s, fontSize: Math.min(34, s.fontSize + 1) }))
-      if (e.key === '-') setSettings((s) => ({ ...s, fontSize: Math.max(14, s.fontSize - 1) }))
+      if (e.key === '+' || e.key === '=') setSettings((s) => ({ ...s, fontSize: Math.min(MAX_READER_FONT_SIZE, s.fontSize + 1) }))
+      if (e.key === '-') setSettings((s) => ({ ...s, fontSize: Math.max(MIN_READER_FONT_SIZE, s.fontSize - 1) }))
       if (e.key === 'Escape') {
         exitFocus()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [changeChapter, chapterIndex, closePanels, exitFocus, setSettings])
+  }, [changeChapter, chapterIndex, closePanels, exitFocus, focusActive, setSettings])
 
   const overall = book ? progressPercent(chapterIndex, book.chapters.length, scrollPercent) : 0
   const chapter = book?.chapters[chapterIndex]
@@ -231,19 +225,12 @@ export default function ReaderPage() {
   } as React.CSSProperties
 
   return (
-    <div className={`reader-shell theme-${settings.theme} font-${settings.fontFamily} ${settings.focusMode ? 'focus-mode' : ''} ${expanded ? 'expanded-mode' : ''}`} style={readerVars}>
+    <div className={`reader-shell theme-${settings.theme} font-${settings.fontFamily} ${focusActive ? 'focus-mode' : ''}`} style={readerVars}>
       <div className="reader-progress-top"><i style={{ width: `${overall}%` }} /></div>
 
-      {(settings.focusMode || expanded) && (
-        <div className="reader-exit-controls">
-          {settings.focusMode && <button className="focus-exit" onClick={exitFocus} aria-label="Выйти из режима фокусировки" title="Выйти из режима фокусировки (F или Esc)">
-            <Minimize2 size={18} /><span>Выйти из фокуса</span><kbd>F</kbd>
-          </button>}
-          {isFullscreen && <button className="fullscreen-exit" onClick={toggleFullscreen} disabled={fullscreenBusy} aria-label="Выйти из полноэкранного режима">
-            <Shrink size={18} /><span>Выйти из полного экрана</span>
-          </button>}
-        </div>
-      )}
+      {focusActive && <button className="focus-exit" onClick={exitFocus} aria-label="Выйти из режима фокусировки" title="Выйти из режима фокусировки (F или Esc)">
+        <Minimize2 size={18} />
+      </button>}
       {displayError && <p className="reader-display-error" role="status">{displayError}</p>}
 
       <header className="reader-topbar">
@@ -256,7 +243,8 @@ export default function ReaderPage() {
           <button className={`icon-btn ${speechOpen ? 'active' : ''}`} onClick={() => { setSpeechOpen(!speechOpen); setSettingsOpen(false) }} title="Озвучить текст"><Volume2 size={18} /></button>
           <button className="icon-btn" onClick={addBookmark} title="Добавить закладку"><BookmarkIcon size={18} /></button>
           <button className="icon-btn fullscreen-toggle" onClick={toggleFullscreen} disabled={fullscreenBusy} aria-pressed={isFullscreen} aria-label={isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'} title={isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'}>{isFullscreen ? <Shrink size={18} /> : <Expand size={18} />}</button>
-          <button className={`icon-btn ${settingsOpen ? 'active' : ''}`} onClick={() => setSettingsOpen(!settingsOpen)} title="Настройки"><Settings2 size={18} /></button>
+          <button className={`icon-btn ${settingsOpen ? 'active' : ''}`} onClick={() => setSettingsOpen(!settingsOpen)} aria-expanded={settingsOpen} aria-controls="appearance-settings" title="Настройки"><Settings2 size={18} /></button>
+          <a className="icon-btn" href={api.bookPdfUrl(book.id)} download aria-label="Скачать книгу в PDF" title="Скачать книгу в PDF"><Download size={18} /></a>
         </div>
       </header>
 
@@ -336,7 +324,7 @@ export default function ReaderPage() {
         <button onClick={addBookmark}><BookmarkIcon size={18} /><span>Закладка</span></button>
         <button onClick={() => setSpeechOpen(true)}><Volume2 size={18} /><span>Диктор</span></button>
         <button onClick={() => { setSideTab('search'); setSideOpen(true) }}><Search size={18} /><span>Поиск</span></button>
-        <button onClick={() => setSettingsOpen(true)}><Settings2 size={18} /><span>Текст</span></button>
+        <button onClick={() => setSettingsOpen(true)} aria-expanded={settingsOpen} aria-controls="appearance-settings"><Settings2 size={18} /><span>Настройки</span></button>
         <button onClick={toggleFullscreen} disabled={fullscreenBusy} aria-pressed={isFullscreen} aria-label={isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'}>{isFullscreen ? <Shrink size={18} /> : <Expand size={18} />}<span>{isFullscreen ? 'Свернуть' : 'Весь экран'}</span></button>
       </nav>
 

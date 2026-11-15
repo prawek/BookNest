@@ -1,5 +1,8 @@
 import type { AppearancePreferences, AppStyle, AppTheme, PageTheme, ReaderSettings, ResolvedTheme } from './types'
 
+export const MIN_READER_FONT_SIZE = 10
+export const MAX_READER_FONT_SIZE = 34
+
 export const DEFAULT_READER_SETTINGS: ReaderSettings = {
   theme: 'paper', fontFamily: 'literata', fontSize: 19, lineHeight: 1.75,
   contentWidth: 760, letterSpacing: 0, paragraphSpacing: 1, textAlign: 'left', focusMode: false,

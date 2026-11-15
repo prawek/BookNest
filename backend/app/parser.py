@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+from codecs import BOM_UTF16_BE, BOM_UTF16_LE, BOM_UTF32_BE, BOM_UTF32_LE
 import io
 import re
 from pathlib import Path
+from urllib.parse import quote, urljoin, urlparse
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from docx import Document
 from ebooklib import epub, ITEM_DOCUMENT
+from markdownify import MarkdownConverter
 from pypdf import PdfReader
 
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".markdown", ".epub", ".docx", ".pdf"}
 MAX_FILE_SIZE = 20 * 1024 * 1024
+TELEGRAM_HOSTS = {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
 
 
 class ParseError(ValueError):
@@ -81,19 +85,31 @@ def _text_quality_score(text: str) -> float:
 
 
 def _decode_text(data: bytes, encoding_hint: str | None = None) -> str:
+    # A valid Unicode stream takes precedence over scoring its legacy decodings.
+    for bom, encoding in (
+        ((BOM_UTF32_BE, BOM_UTF32_LE), "utf-32"), ((BOM_UTF16_BE, BOM_UTF16_LE), "utf-16"),
+    ):
+        if not data.startswith(bom):
+            continue
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            break
+    try:
+        decoded_utf8 = data.decode("utf-8-sig")
+        if "\0" not in decoded_utf8:
+            return decoded_utf8
+    except UnicodeDecodeError:
+        pass
+
     hint = _normalize_encoding_name(encoding_hint)
     markup_hint = _encoding_from_markup(data)
-
-    candidates: list[str] = []
-    ordered_encodings = [hint, markup_hint, "utf-8-sig", "utf-8", "koi8-r", "cp1251", "cp866", "cp1252", "latin-1"]
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        ordered_encodings.insert(2, "utf-16")
-    for encoding in ordered_encodings:
-        if encoding and encoding not in candidates:
-            candidates.append(encoding)
+    candidates = dict.fromkeys([hint, markup_hint, "koi8-r", "cp1251", "cp866", "cp1252", "latin-1"])
 
     decoded: list[tuple[float, int, str]] = []
     for index, encoding in enumerate(candidates):
+        if encoding is None:
+            continue
         try:
             value = data.decode(encoding)
         except (UnicodeDecodeError, LookupError):
@@ -103,8 +119,6 @@ def _decode_text(data: bytes, encoding_hint: str | None = None) -> str:
             score += 8  # HTTP Content-Type is useful, but not trusted blindly.
         if encoding == markup_hint:
             score += 6
-        if encoding in {"utf-8", "utf-8-sig"}:
-            score += 4
         decoded.append((score, -index, value))
 
     if not decoded:
@@ -122,33 +136,43 @@ def _normalize(text: str) -> str:
 
 def _normalize_markdown(text: str) -> str:
     # Do not trim end-of-line spaces: in Markdown they can represent an explicit <br>.
-    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
 
 
-def _html_to_text(html: str | bytes, mark_headings: bool = False) -> str:
-    soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["head", "script", "style", "nav", "noscript", "form", "header", "footer"]):
+def _html_to_text(content: Tag, mark_headings: bool = False) -> str:
+    for tag in content(["head", "script", "style", "nav", "noscript", "form", "header", "footer"]):
         tag.decompose()
     if mark_headings:
-        for heading in soup.find_all(re.compile(r"^h[1-6]$")):
-            heading.replace_with(f"\n\n# {heading.get_text(' ', strip=True)}\n\n")
-    for br in soup.find_all("br"):
+        for heading in content.find_all(re.compile(r"^h[1-6]$")):
+            heading.replace_with(f"\n\n# {_tag_text(heading)}\n\n")
+    for br in content.find_all("br"):
         br.replace_with("\n")
-    for tag in soup.find_all(["p", "div", "section", "li", "blockquote", "h1", "h2", "h3", "h4", "pre"]):
-        tag.append("\n")
-    return _normalize(soup.get_text(" "))
+    for tag in content.find_all(["p", "div", "section", "li", "blockquote", "h1", "h2", "h3", "h4", "pre"]):
+        tag.append("\n\n")
+    return _normalize(content.get_text())
 
 
 _LIBRU_DAMAGED_WORD = re.compile(r"(?<![\w@/])[A-Za-z@\[\\\]^_`{|}~\x7f]{3,}(?![\w/])")
+_LIBRU_PART_HEADING = re.compile(r"#\s+\*?\s*((?:часть|part)\s+[^*]+?)\s*\*?", re.I)
+_LIBRU_ASCII_HEADING = re.compile(r"(?m)^[ \t]*\x14([^\x14\x15\r\n]+)\x15[ \t]*$")
+# These four tokens in the TextShare edition already contain missing or mistyped letters.
+_LIBRU_TEXTSHARE_STRANGER = {
+    "jnkea`kq": "колебался",
+    "deb`r|q": "деваться",
+    "p`gd`kq": "раздался",
+    "qnqr`bkk": "составлял",
+}
 
 
-def _repair_libru_words(text: str) -> str:
+def _repair_libru_words(text: str, corrections: dict[str, str] | None = None) -> str:
     """Recover Windows-1251 words whose high bits were lost in old Lib.ru files.
 
     This is deliberately limited to Russian Lib.ru prose with several damaged
-    words. Unmarked Latin tokens are repaired only if the resulting Russian word
-    also occurs intact in the same book; English names and Roman numerals survive.
+    words. For unmarked Latin tokens, require an intact match in the book or a
+    recorded correction for the edition.
     """
+    if corrections:
+        text = _LIBRU_DAMAGED_WORD.sub(lambda match: corrections.get(match.group(), match.group()), text)
     russian_words = set(re.findall(r"[а-яё]+", text.lower()))
     russian_letters = sum(len(word) for word in re.findall(r"[А-Яа-яЁё]+", text))
     latin_letters = sum(ch.isascii() and ch.isalpha() for ch in text)
@@ -185,20 +209,62 @@ def _parse_libru_html(soup: BeautifulSoup) -> tuple[str | None, str | None, list
     if not selector or "lib.ru html" not in selector.get_text(" ").lower():
         return None
     heading = soup.find(["h1", "h2"])
-    content = heading.find_parent("pre") if heading else None
-    if content is None:
+    if heading is None:
         return None
+    title = _tag_text(heading) or None
+    content = heading.find_parent("pre")
+    if content is None:
+        content = soup.body
+        if content is None or content.find(["img", "figure"]):
+            return None
+        rules = content.find_all("hr", recursive=False, limit=2)
+        if len(rules) != 2 or rules[0].find_previous(["h1", "h2"]) is not heading:
+            return None
+        first_rule, second_rule = rules
+        bibliography = []
+        for node in first_rule.next_siblings:
+            if node is second_rule:
+                break
+            bibliography.append(node.get_text() if isinstance(node, Tag) else str(node))
+        if not re.search(r"перевод|\bOCR\b", "".join(bibliography), flags=re.I):
+            return None
+        # The formatted export puts its navigation before the bibliography.
+        for node in list(content.contents):
+            if node is first_rule:
+                break
+            node.extract()
+        for rule in rules:
+            rule.replace_with("\n--------------------\n")
+    else:
+        heading.decompose()
+        for footer in reversed(content.find_all("pre")):
+            if footer.find("small") and "Last-modified:" in footer.get_text():
+                footer.decompose()
+    return _parse_libru_text(_html_to_text(content, mark_headings=True), title)
 
-    title = heading.get_text(" ", strip=True) or None
-    heading.decompose()
-    for footer in reversed(content.find_all("pre")):
-        if footer.find("small") and "Last-modified:" in footer.get_text():
-            footer.decompose()
-    text = _html_to_text(str(content), mark_headings=True)
+
+def _parse_libru_ascii(text: str) -> tuple[str | None, None, list[dict]] | None:
+    text = text.replace("\r\n", "\n").replace("\r", "\n").lstrip()
+    heading = _LIBRU_ASCII_HEADING.match(text)
+    if heading is None or not _LIBRU_ASCII_HEADING.search(text, heading.end()):
+        return None
+    title = heading.group(1).strip()
+    body = _LIBRU_ASCII_HEADING.sub(lambda match: f"# {match.group(1).strip()}", text[heading.end():])
+    # The text export can put the closing rule on the last bibliography line.
+    body = re.sub(r"(?m)(?<=\w)[ \t]*(-{10,})[ \t]*$", r"\n\1", body, count=1)
+    return _parse_libru_text(body, title, paragraph_indent=1)
+
+
+def _parse_libru_text(
+    text: str, title: str | None, paragraph_indent: int = 3,
+) -> tuple[str | None, None, list[dict]]:
     # Only discard the delimited bibliographic block at the start. An author's
     # preface or an epigraph after it remains part of the book.
-    metadata = re.match(r"\A\s*-{10,}\s*\n.*?\n-{10,}[^\S\n]*(?:\n|$)", text, flags=re.S)
+    metadata = re.match(r"\A\s*-{10,}\s*\n.*?\n[^\S\n]*-{10,}[^\S\n]*(?:\n|$)", text, flags=re.S)
+    corrections = None
     if metadata and re.search(r"перевод|\bOCR\b", metadata.group(), flags=re.I):
+        if title == "Альбер Камю. Посторонний" and "OCR: TextShare" in metadata.group():
+            corrections = _LIBRU_TEXTSHARE_STRANGER
         text = text[metadata.end():]
 
     # Hard-wrapped lines inside <pre> belong to one paragraph. Indentation marks
@@ -207,7 +273,7 @@ def _parse_libru_html(soup: BeautifulSoup) -> tuple[str | None, str | None, list
     paragraph: list[str] = []
     for line in text.splitlines():
         value = line.strip()
-        if not value or value.startswith("# ") or (paragraph and re.match(r"\s{3,}\S", line)):
+        if not value or value.startswith("# ") or len(line) - len(line.lstrip()) >= paragraph_indent:
             if paragraph:
                 blocks.append(" ".join(paragraph))
                 paragraph = []
@@ -217,34 +283,42 @@ def _parse_libru_html(soup: BeautifulSoup) -> tuple[str | None, str | None, list
             paragraph.append(re.sub(r"[ \t]+", " ", value))
     if paragraph:
         blocks.append(" ".join(paragraph))
-    text = _repair_libru_words("\n\n".join(blocks))
-    return title, None, _split_text_into_chapters(text, content_format="plain", preserve_preface=True)
+    if sum(bool(_LIBRU_PART_HEADING.fullmatch(block)) for block in blocks) > 1:
+        part = ""
+        for index, block in enumerate(blocks):
+            if match := _LIBRU_PART_HEADING.fullmatch(block):
+                part = match.group(1)
+            elif part and block.startswith("# "):
+                blocks[index] = f"# {part} · {block[2:]}"
+    text = _repair_libru_words("\n\n".join(blocks), corrections)
+    return title, None, _split_text_into_chapters(text, preserve_preface=True, explicit_headings=True)
 
 
 def _looks_like_heading(line: str) -> bool:
     value = line.strip()
     if not 2 <= len(value) <= 100:
         return False
-    patterns = [
-        r"^(глава|chapter|часть|part|книга|book)\s+[\divxlcdmа-яё]+[\s.:—-].*$",
-        r"^(пролог|эпилог|prologue|epilogue)$",
-        r"^#{1,4}\s+.+$",
-    ]
-    if any(re.match(p, value, flags=re.I) for p in patterns):
-        return True
-    words = value.split()
-    return len(words) <= 8 and value.isupper() and any(ch.isalpha() for ch in value)
+    return bool(re.fullmatch(
+        r"(?:глава|chapter|часть|part|книга|book)\s+(?:\d+|[ivxlcdm]+"
+        r"|первая|вторая|третья|четв[её]ртая|пятая|шестая|седьмая|восьмая|девятая|десятая)"
+        r"(?:\s*[.:—–-](?:\s+.+)?)?|пролог|эпилог|prologue|epilogue|#{1,4}\s+.+",
+        value, flags=re.I,
+    ))
 
 
 def _split_text_into_chapters(
     text: str, target_size: int = 18000, content_format: str = "plain", preserve_preface: bool = False,
+    *, explicit_headings: bool = False,
 ) -> list[dict]:
     text = _normalize(text)
     if not text:
         raise ParseError("В файле не найден читаемый текст")
 
     lines = text.split("\n")
-    heading_positions = [i for i, line in enumerate(lines) if _looks_like_heading(line)]
+    if explicit_headings:
+        heading_positions = [i for i, line in enumerate(lines) if line.startswith("# ")]
+    else:
+        heading_positions = [i for i, line in enumerate(lines) if _looks_like_heading(line)]
     chapters: list[dict] = []
 
     if heading_positions:
@@ -279,36 +353,39 @@ def _split_text_into_chapters(
 def _clean_markdown_heading(value: str) -> str:
     value = re.sub(r"^#{1,6}\s+", "", value.strip())
     value = re.sub(r"\s+#+\s*$", "", value)
-    value = re.sub(r"[*_~`]", "", value)
-    value = re.sub(r"\[(.*?)\]\([^)]*\)", r"\1", value)
+    value = re.sub(r"(?<!\\)\[(.*?)\]\([^)]*\)", r"\1", value)
+    value = re.sub(r"\\([!-/:-@\[-`{-~])|[*_~`]", r"\1", value)
     return value.strip() or "Раздел"
 
 
-def _split_markdown_into_chapters(markdown: str, target_size: int = 18000) -> list[dict]:
+def _split_markdown_into_chapters(
+    markdown: str, target_size: int = 18000, *, article_title: str | None = None,
+) -> list[dict]:
     markdown = _normalize_markdown(markdown)
-    if not markdown:
+    if not markdown.strip():
         raise ParseError("В файле не найден читаемый текст")
 
     lines = markdown.split("\n")
     headings: list[tuple[int, str]] = []
-    in_fence = False
     fence_marker = ""
+    blocks: list[str] = []
+    block_start = 0
 
     for index, line in enumerate(lines):
-        stripped = line.lstrip()
-        fence = re.match(r"^(```+|~~~+)", stripped)
-        if fence:
-            marker = fence.group(1)[0]
-            if not in_fence:
-                in_fence = True
-                fence_marker = marker
-            elif marker == fence_marker:
-                in_fence = False
+        fence = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence_marker:
+            if fence and fence.group(1).startswith(fence_marker) and not fence.group(2).strip():
                 fence_marker = ""
             continue
-        if in_fence:
+        if fence:
+            fence_marker = fence.group(1)
             continue
-        match = re.match(r"^\s{0,3}(#{1,2})\s+(.+?)\s*$", line)
+        if not line.strip():
+            if index > block_start:
+                blocks.append("\n".join(lines[block_start:index]))
+            block_start = index + 1
+            continue
+        match = re.match(r"^ {0,3}(#{1,2})[ \t]+(.+?)\s*$", line)
         if match:
             headings.append((index, _clean_markdown_heading(match.group(2))))
 
@@ -316,17 +393,21 @@ def _split_markdown_into_chapters(markdown: str, target_size: int = 18000) -> li
     if headings:
         first = headings[0][0]
         preface = _normalize_markdown("\n".join(lines[:first]))
-        if len(preface) > 80:
+        if preface.strip():
             chapters.append({"title": "Начало", "text": preface, "format": "markdown"})
 
         for position, (start, title) in enumerate(headings):
             end = headings[position + 1][0] if position + 1 < len(headings) else len(lines)
             body = _normalize_markdown("\n".join(lines[start + 1:end]))
-            if body:
+            if body.strip():
                 chapters.append({"title": title[:120], "text": body, "format": "markdown"})
 
+    if not chapters and article_title is not None:
+        return [{"title": article_title[:120], "text": markdown, "format": "markdown"}]
+
     if not chapters:
-        blocks = [block for block in re.split(r"\n{2,}", markdown) if block.strip()]
+        if block_start < len(lines):
+            blocks.append("\n".join(lines[block_start:]))
         buffer: list[str] = []
         size = 0
         for block in blocks:
@@ -341,31 +422,205 @@ def _split_markdown_into_chapters(markdown: str, target_size: int = 18000) -> li
     return chapters
 
 
-def _parse_txt_or_md(data: bytes, ext: str, encoding_hint: str | None = None) -> tuple[str | None, str | None, list[dict]]:
+class _HtmlMarkdownConverter(MarkdownConverter):
+    def escape(self, text: str, parent_tags: set[str]) -> str:
+        # The reader enables math syntax for Markdown, including inline dollars.
+        return super().escape(text, parent_tags).replace("$", r"\$")
+
+
+def _html_markdown(content: Tag, source_url: str | None) -> str:
+    for tag in content.select(
+        "head, script, style, nav, noscript, form, header, footer, template, button, svg, [hidden], [role=navigation]"
+    ):
+        tag.decompose()
+    for tag in content.select("a[href], img[src]"):
+        attr = "href" if tag.name == "a" else "src"
+        url = str(tag[attr]).strip()
+        if url:
+            try:
+                absolute_url = urljoin(source_url, url) if source_url else url
+            except ValueError:
+                del tag[attr]
+                continue
+            # Angle brackets, whitespace and parentheses can break a Markdown link.
+            tag[attr] = quote(absolute_url, safe="/:?#[]@!$&'*+,;=%")
+
+    return _HtmlMarkdownConverter(
+        heading_style="ATX", escape_misc=True, wrap=True, wrap_width=None,
+    ).convert_soup(content)
+
+
+def _tag_text(tag: Tag | None) -> str:
+    return " ".join(tag.get_text().split()) if tag else ""
+
+
+def _parse_telegram_html(soup: BeautifulSoup, source_url: str | None) -> tuple[str, str | None, list[dict]] | None:
+    if source_url is not None and urlparse(source_url).hostname not in TELEGRAM_HOSTS:
+        return None
+    messages = soup.select(".tgme_widget_message[data-post]")
+    channel = soup.select_one(".tgme_channel_info_header_title")
+    if not messages and not soup.select_one(".tgme_page_wrap, .tgme_channel_history, .tgme_widget_message_error"):
+        return None
+
+    chapters = []
+    author = _tag_text(messages[0].select_one(".tgme_widget_message_owner_name")) if messages else ""
+    for message in messages:
+        body = soup.new_tag("div")
+        text = message.select_one(".tgme_widget_message_text")
+        if text is not None:
+            body.append(text.extract())
+        for photo in message.select(".tgme_widget_message_photo_wrap[style]"):
+            match = re.search(r"""background-image:\s*url\(['"](https?://[^'"]+)['"]\)""", photo["style"])
+            if match:
+                paragraph = soup.new_tag("p")
+                paragraph.append(soup.new_tag("img", src=match.group(1)))
+                body.append(paragraph)
+        markdown = _normalize_markdown(_html_markdown(body, source_url))
+        if markdown:
+            post_id = message["data-post"].rsplit("/", 1)[-1]
+            post_title = f"Пост №{post_id}" if post_id.isdecimal() else "Пост"
+            chapters.append({"title": post_title, "text": markdown, "format": "markdown"})
+
+    if not chapters:
+        raise ParseError("В Telegram нет доступного текста или фото. Проверьте ссылку на публичный пост или канал.")
+    title = _tag_text(channel) or (f"{author} · {chapters[0]['title']}" if author else chapters[0]["title"])
+    return title, None if channel else author or None, chapters
+
+
+def _parse_html_book(soup: BeautifulSoup, source_url: str | None) -> tuple[str | None, str | None, list[dict]]:
+    telegram = _parse_telegram_html(soup, source_url)
+    if telegram is not None:
+        return telegram
+
+    source = urlparse(source_url or "")
+    host = (source.hostname or "").removeprefix("www.").removeprefix("m.")
+    catalog_pages = {
+        "ilibrary.ru": (r"^/text/\d+(?:/index\.html)?/?$", '#text a[href*="/p.1/"]'),
+        "culture.ru": (r"^/books/\d+(?:/[^/]+)?/?$", 'h1[class*="AboutBook"]'),
+        "tolstoy.ru": (r"^/creativity/fiction/\d+/?$", 'a[href$=".epub"]'),
+        "rusneb.ru": (r"^/catalog/", 'a[href*="getFiles.php"]'),
+        "archive.org": (r"^/details/", '#maincontent a[href*="/download/"]'),
+    }
+    if host in catalog_pages:
+        path, marker = catalog_pages[host]
+        if re.match(path, source.path) and soup.select_one(marker):
+            raise ParseError("По ссылке открывается карточка издания. Вставьте адрес страницы чтения или файла книги.")
+    if host == "samovar.live" and source.path.startswith("/book/") and soup.select_one("#root .nojs"):
+        raise ParseError("По ссылке доступен только фрагмент книги. Полный текст открывается в браузере.")
+    if host == "feb-web.ru" and soup.select_one("frameset frame, base[target=doctext]"):
+        raise ParseError("По ссылке открывается навигация ФЭБ. Вставьте адрес страницы с текстом произведения.")
+
+    if host == "litres.ru" and source.path.rstrip("/").endswith("/chitat-onlayn"):
+        reader = soup.select_one('[class$="_online_reading"]')
+        heading = soup.select_one("#read-online-title")
+        if heading is not None and reader is not None and reader.find("p"):
+            title = _tag_text(heading)
+            byline = heading.find_next("a", href=re.compile(r"^/author/"))
+            text = _html_markdown(reader, source_url)
+            return title, _tag_text(byline) or None, _split_markdown_into_chapters(text, article_title=title)
+
+    if host == "bsky.app" and re.fullmatch(r"/profile/[^/]+/post/[^/]+/?", source.path):
+        summary = soup.select_one("#bsky_post_summary")
+        if summary is not None:
+            post = summary.select_one("#bsky_post_text")
+            if post is not None:
+                author = _tag_text(summary.select_one("#bsky_display_name")) or None
+                handle = _tag_text(summary.select_one("#bsky_handle"))
+                title = f"Пост {handle}" if handle else "Пост Bluesky"
+                text = _html_markdown(post, source_url)
+                return title, author, _split_markdown_into_chapters(text, article_title=title)
+
+    source_selectors = {
+        "vk.ru": ".article_view",
+        "vk.com": ".article_view",
+        "telegra.ph": ".tl_article_content",
+        "graph.org": ".tl_article_content",
+        "telegram.org": "#dev_page_content_wrap",
+        "habr.com": "article #post-content-body",
+        "ilibrary.ru": "#text",
+        "feb-web.ru": "#prose, #poem",
+    }
+    selector = source_selectors.get(host)
+    if source_url is None:
+        site_name = soup.select_one('meta[property="og:site_name"]')
+        brand = str(site_name.get("content", "")).lower() if site_name else ""
+        selector = {"vk": ".article_view", "telegraph": ".tl_article_content"}.get(brand)
+    article = soup.select_one(selector) if selector else None
+    if article is None:
+        for selector in ('[itemprop~="articleBody"]', "article", "main"):
+            candidates = soup.select(selector, limit=2)
+            if len(candidates) == 1:
+                article = candidates[0]
+                break
+    content = article or soup.body or soup
+    if selector == ".article_view" and article is not None:
+        for tag in article.select(".article__info_line, .article_anchor_button"):
+            tag.decompose()
+
+    heading = content.find("h1") or (content.find_parent("article") or content).find("h1")
+    heading = heading or content.find("h2") or soup.find("h1")
+    title = _tag_text(heading)
+    if not title or re.fullmatch(r"(?:(?i:глава|chapter|часть|part)\s+)?(?:[0-9]+|[IVXLCDM]+)\.?", title):
+        title = _tag_text(soup.title) or title
+    title = title or None
+    author_meta = soup.find("meta", attrs={"name": re.compile(r"^author$", re.I)})
+    author = (str(author_meta.get("content", "")).strip() or None) if author_meta else None
+    if selector == "article #post-content-body" and article is not None:
+        author = _tag_text(content.find_parent("article").select_one(".author .tm-user-info__username")) or author
+    if selector == ".tl_article_content" and article is not None:
+        byline = content.find("address", recursive=False)
+        if byline is not None:
+            author = _tag_text(byline.find("a") or byline) or author
+            byline.decompose()
+    if selector == "#text" and article is not None:
+        byline = article.select_one(":scope > .author")
+        if byline is not None:
+            author = _tag_text(byline) or author
+            byline.decompose()
+        for tag in article.select("#thdr, #tbd, iframe"):
+            tag.decompose()
+        for paragraph in article.find_all("z"):
+            paragraph.name = "p"
+    if host == "feb-web.ru" and article is not None and article.get("id") in {"prose", "poem"}:
+        title_meta = soup.select_one('meta[name="title" i][content]')
+        if title_meta is not None:
+            title = str(title_meta["content"]).strip() or title
+        for marker in article.select("span.page"):
+            marker.decompose()
+
+    markdown = _html_markdown(content, source_url)
+    chapters = _split_markdown_into_chapters(markdown, article_title=title or "Раздел 1")
+    return title, author, chapters
+
+
+def _parse_txt_or_md(
+    data: bytes, ext: str, encoding_hint: str | None = None, source_url: str | None = None,
+) -> tuple[str | None, str | None, list[dict]]:
     text = _decode_text(data, encoding_hint=encoding_hint)
-    stripped = text.lstrip().lower()
-    if stripped.startswith("<!doctype html") or stripped.startswith("<html") or "<body" in stripped[:3000]:
+    is_markdown = ext in {".md", ".markdown"}
+    if is_markdown and source_url is None:
+        return None, None, _split_markdown_into_chapters(text)
+    is_html = re.match(
+        r"\s*(?:(?:<\?xml[^>]*\?>|<!--.*?-->|<base\s+[^>]+>|<script\b[^>]*>\s*</script>)\s*)*"
+        r"(?:<!doctype\s+html\b|<(?:html|head|body)(?=[\s>]))",
+        text, flags=re.I | re.S,
+    )
+    if is_html:
         soup = BeautifulSoup(text, "html.parser")
-        libru_book = _parse_libru_html(soup)
+        host = urlparse(source_url or "").hostname or ""
+        if not source_url or host == "lib.ru" or host.endswith(".lib.ru"):
+            libru_book = _parse_libru_html(soup)
+            if libru_book is not None:
+                return libru_book
+        return _parse_html_book(soup, source_url)
+
+    if is_markdown:
+        return None, None, _split_markdown_into_chapters(text)
+    if text.lstrip().startswith("\x14"):
+        libru_book = _parse_libru_ascii(text)
         if libru_book is not None:
             return libru_book
-        title = None
-        author = None
-        title_tag = soup.find("title")
-        heading = soup.find(["h1", "h2"])
-        if heading:
-            title = heading.get_text(" ", strip=True) or None
-        elif title_tag:
-            title = title_tag.get_text(" ", strip=True) or None
-        author_meta = soup.find("meta", attrs={"name": re.compile(r"^author$", re.I)})
-        if author_meta and author_meta.get("content"):
-            author = str(author_meta.get("content")).strip() or None
-        text = _html_to_text(text, mark_headings=True)
-        return title, author, _split_text_into_chapters(text, content_format="plain")
-
-    if ext in {".md", ".markdown"}:
-        return None, None, _split_markdown_into_chapters(text)
-    return None, None, _split_text_into_chapters(text, content_format="plain")
+    return None, None, _split_text_into_chapters(text, preserve_preface=True)
 
 
 def _parse_docx(data: bytes) -> tuple[str | None, str | None, list[dict]]:
@@ -383,7 +638,9 @@ def _parse_docx(data: bytes) -> tuple[str | None, str | None, list[dict]]:
             blocks.append(f"# {value}" if len(value) < 100 else value)
         else:
             blocks.append(value)
-    return title, author, _split_text_into_chapters("\n\n".join(blocks), content_format="plain")
+    return title, author, _split_text_into_chapters(
+        "\n\n".join(blocks), preserve_preface=True, explicit_headings=True,
+    )
 
 
 def _parse_pdf(data: bytes) -> tuple[str | None, str | None, list[dict]]:
@@ -407,20 +664,38 @@ def _parse_epub(data: bytes) -> tuple[str | None, str | None, list[dict]]:
     title = title_meta[0][0] if title_meta else None
     author = author_meta[0][0] if author_meta else None
     chapters: list[dict] = []
-    for item in book.get_items_of_type(ITEM_DOCUMENT):
-        text = _html_to_text(item.get_content())
-        if len(text) < 80:
-            continue
+    documents = {item.get_id(): item for item in book.get_items_of_type(ITEM_DOCUMENT)}
+    spine = dict.fromkeys(item_id for item_id, _ in book.spine if item_id in documents)
+    item_ids = dict.fromkeys([*spine, *documents])
+    for item_id in item_ids:
+        item = documents[item_id]
         soup = BeautifulSoup(item.get_content(), "html.parser")
+        title_page = soup.select_one("section[epub\\:type=titlepage], section.titlepage")
+        if title_page is not None:
+            # Some converters emit a stylesheet as an escaped paragraph on the title page.
+            for paragraph in title_page.find_previous_siblings("p"):
+                if re.fullmatch(r"<style\b[^>]*>.*?</style>", paragraph.get_text(strip=True), flags=re.S | re.I):
+                    paragraph.decompose()
+        if (title, author) == ("Посторонний", "Альбер Камю") and "OCR: TextShare" in soup.get_text():
+            for heading in soup.find_all(["h1", "h2"]):
+                if _tag_text(heading) in {title, author}:
+                    heading.decompose()
+            _, _, sections = _parse_libru_text(_html_to_text(soup, mark_headings=True), f"{author}. {title}")
+            chapters.extend(sections)
+            continue
+        text = _html_to_text(soup)
         heading = soup.find(["h1", "h2", "h3"])
-        chapter_title = heading.get_text(" ", strip=True) if heading else Path(item.get_name()).stem
+        heading_text = _tag_text(heading)
+        if not text or (title_page is not None and " ".join(text.split()) == heading_text):
+            continue
+        chapter_title = heading_text or Path(item.get_name()).stem
         chapters.append({"title": chapter_title[:120] or f"Раздел {len(chapters) + 1}", "text": text, "format": "plain"})
     if not chapters:
         raise ParseError("В EPUB не найден читаемый текст")
     return title, author, chapters
 
 
-def parse_book(filename: str, data: bytes, encoding_hint: str | None = None) -> dict:
+def parse_book(filename: str, data: bytes, encoding_hint: str | None = None, *, source_url: str | None = None) -> dict:
     if not data:
         raise ParseError("Файл пуст")
     if len(data) > MAX_FILE_SIZE:
@@ -431,7 +706,7 @@ def parse_book(filename: str, data: bytes, encoding_hint: str | None = None) -> 
         raise ParseError("Поддерживаются TXT, MD, EPUB, DOCX и PDF")
 
     if ext in {".txt", ".md", ".markdown"}:
-        title, author, chapters = _parse_txt_or_md(data, ext, encoding_hint=encoding_hint)
+        title, author, chapters = _parse_txt_or_md(data, ext, encoding_hint=encoding_hint, source_url=source_url)
     elif ext == ".docx":
         title, author, chapters = _parse_docx(data)
     elif ext == ".pdf":

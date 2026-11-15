@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { alignSpeechBoundaries, collectSpeechChunks, NarrationBuffer, narrationBlob, speechWordAt, speechWordStart } from '../src/lib/speech.ts'
+import { api } from '../src/lib/api.ts'
+import { alignSpeechBoundaries, bufferedSpeech, collectSpeechChunks, NarrationBuffer, narrationBlob, speechWordAt, speechWordStart } from '../src/lib/speech.ts'
 
 test('choosing part of a formatted word starts at the whole word', () => {
   assert.equal(speechWordStart('Глава. подсветка слов', 10), 7)
@@ -65,6 +66,54 @@ test('Base64 audio retains its bytes and MIME type', async () => {
 })
 
 const narration = (text) => ({ audio: Buffer.from(text).toString('base64'), boundaries: [{ text, start: 0, duration: 1 }] })
+
+test('playback waits for the opening buffer and keeps requests ahead in chapter order', async () => {
+  const chunks = ['one', 'two', 'three', 'four', 'five'].map((text) => ({ text, words: [] }))
+  const requests = new Map()
+  const queue = bufferedSpeech(chunks, ({ text }) => new Promise((resolve) => requests.set(text, resolve)), new AbortController().signal)
+  let started = false
+  const opening = queue.next().then((result) => { started = true; return result.value })
+  assert.deepEqual([...requests.keys()], ['one', 'two', 'three'])
+  requests.get('one')('audio 1')
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(started, false)
+  requests.get('two')('audio 2')
+  assert.deepEqual(await opening, { chunk: chunks[0], narration: 'audio 1' })
+  assert.ok(requests.has('four'))
+  requests.get('four')('audio 4')
+  requests.get('three')('audio 3')
+  assert.equal((await queue.next()).value.narration, 'audio 2')
+  requests.get('five')('audio 5')
+  for (const index of [2, 3, 4]) assert.equal((await queue.next()).value.chunk, chunks[index])
+  assert.equal((await queue.next()).done, true)
+})
+
+test('a failed lookahead is requested again at its turn without dropping text', async () => {
+  const chunks = ['one', 'two', 'three'].map((text) => ({ text, words: [] }))
+  const calls = []
+  const queue = bufferedSpeech(chunks, async ({ text }) => {
+    calls.push(text)
+    if (text === 'two' && calls.filter((value) => value === text).length === 1) throw new Error('offline')
+    return text
+  }, new AbortController().signal)
+  const spoken = []
+  for await (const { narration: audio } of queue) spoken.push(audio)
+  assert.deepEqual(calls, ['one', 'two', 'three', 'two'])
+  assert.deepEqual(spoken, ['one', 'two', 'three'])
+})
+
+test('a temporary synthesis error is retried and an invalid request fails immediately', async (context) => {
+  const signal = new AbortController().signal
+  const fetch = context.mock.method(globalThis, 'fetch')
+  fetch.mock.mockImplementationOnce(async () => Response.json({ detail: 'unavailable' }, { status: 502 }), 0)
+  fetch.mock.mockImplementationOnce(async () => Response.json(narration('hello')), 1)
+  assert.deepEqual(await api.ttsNarration('hello', 'voice', 1, signal), narration('hello'))
+  assert.equal(fetch.mock.callCount(), 2)
+
+  fetch.mock.mockImplementation(async () => Response.json({ detail: 'unknown voice' }, { status: 400 }))
+  await assert.rejects(api.ttsNarration('hello', 'unknown', 1, signal), /unknown voice/)
+  assert.equal(fetch.mock.callCount(), 3)
+})
 
 test('warmup, playback and restart reuse synthesis; voices have separate audio', async () => {
   let calls = 0
