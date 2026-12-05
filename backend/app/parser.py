@@ -6,9 +6,10 @@ import re
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
 
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, Comment, Tag
 from docx import Document
 from ebooklib import epub, ITEM_DOCUMENT
+from markdown_it import MarkdownIt
 from markdownify import MarkdownConverter
 from pypdf import PdfReader
 
@@ -358,15 +359,45 @@ def _clean_markdown_heading(value: str) -> str:
     return value.strip() or "Раздел"
 
 
+def _paginate_article(title: str, markdown: str, target_size: int) -> list[dict]:
+    if len(markdown) <= target_size:
+        return [{"title": title[:120], "text": markdown, "format": "markdown"}]
+
+    # Split between top-level blocks so lists, tables and code fences stay intact.
+    lines = markdown.split("\n")
+    starts = dict.fromkeys(
+        token.map[0] for token in MarkdownIt("commonmark").enable("table").parse(markdown)
+        if token.level == 0 and token.map is not None
+    )
+    boundaries = [0, *(start for start in starts if start > 0), len(lines)]
+    parts = []
+    buffer = ""
+    for start, end in zip(boundaries, boundaries[1:]):
+        block = "\n".join(lines[start:end])
+        if buffer.strip() and len(buffer) + len(block) > target_size:
+            parts.append(_normalize_markdown(buffer))
+            buffer = ""
+        buffer += block + "\n"
+    if buffer.strip():
+        parts.append(_normalize_markdown(buffer))
+
+    chapters = []
+    for index, part in enumerate(parts):
+        suffix = f" · {index + 1}" if index else ""
+        chapters.append({"title": title[:120 - len(suffix)] + suffix, "text": part, "format": "markdown"})
+    return chapters
+
+
 def _split_markdown_into_chapters(
-    markdown: str, target_size: int = 18000, *, article_title: str | None = None,
+    markdown: str, target_size: int = 18000, *, article_title: str | None = None, heading_depth: int = 2,
 ) -> list[dict]:
     markdown = _normalize_markdown(markdown)
     if not markdown.strip():
         raise ParseError("В файле не найден читаемый текст")
 
     lines = markdown.split("\n")
-    headings: list[tuple[int, str]] = []
+    headings: list[tuple[int, int, str]] = []
+    heading_pattern = re.compile(r"^ {0,3}(#{1,%d})[ \t]+(.+?)\s*$" % heading_depth)
     fence_marker = ""
     blocks: list[str] = []
     block_start = 0
@@ -385,25 +416,40 @@ def _split_markdown_into_chapters(
                 blocks.append("\n".join(lines[block_start:index]))
             block_start = index + 1
             continue
-        match = re.match(r"^ {0,3}(#{1,2})[ \t]+(.+?)\s*$", line)
+        match = heading_pattern.match(line)
         if match:
-            headings.append((index, _clean_markdown_heading(match.group(2))))
+            headings.append((index, len(match.group(1)), _clean_markdown_heading(match.group(2))))
 
     chapters: list[dict] = []
     if headings:
         first = headings[0][0]
         preface = _normalize_markdown("\n".join(lines[:first]))
         if preface.strip():
-            chapters.append({"title": "Начало", "text": preface, "format": "markdown"})
+            if article_title is not None:
+                chapters.extend(_paginate_article("Начало", preface, target_size))
+            else:
+                chapters.append({"title": "Начало", "text": preface, "format": "markdown"})
 
-        for position, (start, title) in enumerate(headings):
+        parent_titles = []
+        for position, (start, level, title) in enumerate(headings):
             end = headings[position + 1][0] if position + 1 < len(headings) else len(lines)
             body = _normalize_markdown("\n".join(lines[start + 1:end]))
+            if article_title is None:
+                if body.strip():
+                    chapters.append({"title": title[:120], "text": body, "format": "markdown"})
+                continue
+            parent_titles = [(depth, name) for depth, name in parent_titles if depth < level]
             if body.strip():
-                chapters.append({"title": title[:120], "text": body, "format": "markdown"})
+                title = " · ".join([*(name for _, name in parent_titles), title])
+                chapters.extend(_paginate_article(title, body, target_size))
+                parent_titles.clear()
+            elif level != 1 or title != article_title:
+                parent_titles.append((level, title))
 
     if not chapters and article_title is not None:
-        return [{"title": article_title[:120], "text": markdown, "format": "markdown"}]
+        if headings:
+            raise ParseError("В файле не найден читаемый текст")
+        return _paginate_article(article_title, markdown, target_size)
 
     if not chapters:
         if block_start < len(lines):
@@ -427,12 +473,94 @@ class _HtmlMarkdownConverter(MarkdownConverter):
         # The reader enables math syntax for Markdown, including inline dollars.
         return super().escape(text, parent_tags).replace("$", r"\$")
 
+    def process_text(self, el, parent_tags=None):
+        text = super().process_text(el, parent_tags)
+        following = el.next_sibling
+        # A link immediately after an exclamation mark would become an image.
+        if (text.endswith("!") and isinstance(following, Tag) and following.name == "a"
+                and following.get("href") and "_noformat" not in (parent_tags or ())):
+            return text[:-1] + r"\!"
+        return text
+
+
+_HTML_CHROME = (
+    "head, script, style, nav, noscript, form, template, button, svg, [hidden], [aria-hidden=true], "
+    "[role=navigation], [role=dialog], .breadcrumb, .breadcrumbs, .related-posts, .post-navigation, "
+    ".cookie-banner, #comments, .entry-footer"
+)
+
+
+def _main_html_content(root: Tag) -> Tag:
+    article_bodies = {id(tag) for tag in root.select(
+        '[itemprop~="articleBody"], .entry-content, .post-content, .article-content, .article-body'
+    )}
+    prose_blocks = {"p", "blockquote", "pre", "div", "section"}
+    scores = {}
+    best = root
+    best_score = 0.0
+    # Measure each subtree once. Navigation links and headings carry less
+    # weight than the prose underneath them.
+    for tag in reversed([root, *root.find_all(True)]):
+        length = 20 if tag.name == "img" and tag.has_attr("src") else 0
+        blocks = 0
+        for child in tag.children:
+            if isinstance(child, Tag):
+                length += scores[id(child)]
+                blocks += child.name in prose_blocks and scores[id(child)] > 0
+            elif not isinstance(child, Comment):
+                length += len(child.strip())
+        if tag.name in {"header", "footer", "h1", "h2", "h3", "h4", "h5", "h6"}:
+            length = 0
+        elif tag.name == "a":
+            length *= 0.25
+        scores[id(tag)] = length
+
+        if id(tag) in article_bodies:
+            weight = 1.5
+        elif tag.name == "article":
+            weight = 1.3
+        elif tag.name == "main" or tag.get("role") == "main":
+            weight = 1.1
+        elif tag.name in {"div", "section"} and length >= 120 and blocks >= 2 and not tag.find_parent("table"):
+            weight = 1.15
+        else:
+            continue
+        if length * weight > best_score:
+            best, best_score = tag, length * weight
+    return best
+
+
+def _flatten_layout_tables(content: Tag) -> None:
+    tables = content.find_all("table")
+    if content.name == "table":
+        tables.insert(0, content)
+    for table in reversed(tables):
+        groups = table.find_all(["tbody", "thead", "tfoot"], recursive=False)
+        rows = table.find_all("tr", recursive=False)
+        for group in groups:
+            rows.extend(group.find_all("tr", recursive=False))
+        cells = [cell for row in rows for cell in row.find_all(["td", "th"], recursive=False)]
+        if table.get("role") not in {"presentation", "none"}:
+            # A single cell wrapping prose is common in older book sites.
+            if (len(rows) != 1 or len(cells) != 1 or cells[0].name != "td"
+                    or any(table.has_attr(attr) for attr in ("role", "summary", "aria-label", "aria-labelledby"))
+                    or any(cells[0].has_attr(attr) for attr in ("headers", "colspan", "rowspan"))
+                    or table.find(["caption", "thead", "tfoot"], recursive=False)
+                    or not cells[0].find(["p", "div", "pre", "blockquote", "ul", "ol", "table", "h1", "h2", "h3"])):
+                continue
+        for group in groups:
+            group.unwrap()
+        for row in rows:
+            row.unwrap()
+        for cell in cells:
+            cell.name = "div"
+        table.name = "div"
+
 
 def _html_markdown(content: Tag, source_url: str | None) -> str:
-    for tag in content.select(
-        "head, script, style, nav, noscript, form, header, footer, template, button, svg, [hidden], [role=navigation]"
-    ):
+    for tag in content.select(_HTML_CHROME + ", header, footer"):
         tag.decompose()
+    _flatten_layout_tables(content)
     for tag in content.select("a[href], img[src]"):
         attr = "href" if tag.name == "a" else "src"
         url = str(tag[attr]).strip()
@@ -452,6 +580,27 @@ def _html_markdown(content: Tag, source_url: str | None) -> str:
 
 def _tag_text(tag: Tag | None) -> str:
     return " ".join(tag.get_text().split()) if tag else ""
+
+
+def _prepare_opentext_book(content: Tag, soup: BeautifulSoup) -> str | None:
+    # The archived Word links refer to an obsolete copy of this same page.
+    anchors = {link["name"]: link for link in content.select("a[name][href]")}
+    for name, link in anchors.items():
+        match = re.fullmatch(r"_ftn(ref)?(\d+)", name)
+        if match:
+            target = f"_ftn{'' if match[1] else 'ref'}{match[2]}"
+            if target in anchors and link["href"].endswith(f"#{target}"):
+                link["href"] = f"#{target}"
+    first_note = content.select_one("div#ftn1")
+    if first_note is not None and "_ftn1" in anchors:
+        heading = soup.new_tag("h2")
+        heading.string = "Примечания"
+        first_note.insert_before(heading)
+    for field in soup.select(".entry-content li"):
+        label, _, value = _tag_text(field).partition(":")
+        if label == "Автор" and value.strip():
+            return value.strip()
+    return None
 
 
 def _parse_telegram_html(soup: BeautifulSoup, source_url: str | None) -> tuple[str, str | None, list[dict]] | None:
@@ -539,6 +688,7 @@ def _parse_html_book(soup: BeautifulSoup, source_url: str | None) -> tuple[str |
         "habr.com": "article #post-content-body",
         "ilibrary.ru": "#text",
         "feb-web.ru": "#prose, #poem",
+        "opentextnn.ru": ".entry-content td#maintext > div",
     }
     selector = source_selectors.get(host)
     if source_url is None:
@@ -546,22 +696,22 @@ def _parse_html_book(soup: BeautifulSoup, source_url: str | None) -> tuple[str |
         brand = str(site_name.get("content", "")).lower() if site_name else ""
         selector = {"vk": ".article_view", "telegraph": ".tl_article_content"}.get(brand)
     article = soup.select_one(selector) if selector else None
+    root = soup.body or soup
     if article is None:
-        for selector in ('[itemprop~="articleBody"]', "article", "main"):
-            candidates = soup.select(selector, limit=2)
-            if len(candidates) == 1:
-                article = candidates[0]
-                break
-    content = article or soup.body or soup
+        for tag in root.select(_HTML_CHROME):
+            tag.decompose()
+    content = article if article is not None else _main_html_content(root)
     if selector == ".article_view" and article is not None:
         for tag in article.select(".article__info_line, .article_anchor_button"):
             tag.decompose()
 
-    heading = content.find("h1") or (content.find_parent("article") or content).find("h1")
-    heading = heading or content.find("h2") or soup.find("h1")
+    scope = content.find_parent(["article", "main"])
+    heading = content.find("h1") or (scope.find("h1") if scope is not None else None)
+    heading = heading or soup.select_one("h1.entry-title, h1.post-title") or content.find("h2") or soup.find("h1")
     title = _tag_text(heading)
     if not title or re.fullmatch(r"(?:(?i:глава|chapter|часть|part)\s+)?(?:[0-9]+|[IVXLCDM]+)\.?", title):
-        title = _tag_text(soup.title) or title
+        title_meta = soup.select_one('meta[property="og:title"][content]')
+        title = (str(title_meta["content"]).strip() if title_meta else "") or _tag_text(soup.title) or title
     title = title or None
     author_meta = soup.find("meta", attrs={"name": re.compile(r"^author$", re.I)})
     author = (str(author_meta.get("content", "")).strip() or None) if author_meta else None
@@ -588,8 +738,15 @@ def _parse_html_book(soup: BeautifulSoup, source_url: str | None) -> tuple[str |
         for marker in article.select("span.page"):
             marker.decompose()
 
+    heading_depth = 2
+    if host == "opentextnn.ru" and article is not None:
+        archived_author = _prepare_opentext_book(content, soup)
+        author = author or archived_author
+        heading_depth = 3
     markdown = _html_markdown(content, source_url)
-    chapters = _split_markdown_into_chapters(markdown, article_title=title or "Раздел 1")
+    chapters = _split_markdown_into_chapters(
+        markdown, article_title=title or "Раздел 1", heading_depth=heading_depth,
+    )
     return title, author, chapters
 
 

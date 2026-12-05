@@ -238,6 +238,47 @@ class BookParserTests(unittest.TestCase):
         self.assertEqual([c["title"] for c in book["chapters"]], ["I", "V"])
         self.assertEqual(book_text(book), "Текст первой главы.\n\nТекст пятой главы.")
 
+    def test_selects_article_body_among_multiple_post_containers(self):
+        prose = "Здесь начинается основной текст, который опубликован на странице. " * 3
+        html = f"""<html><head><title>Архив</title></head><body><main>
+        <article><h2>Анонс</h2><p><a href="/news">Прочитать другую публикацию</a></p></article>
+        <article><header><h1>Заголовок публикации</h1></header>
+          <div class="breadcrumbs">Главная › Новости</div>
+          <div class="entry-content"><p>{prose}</p><p>Последняя строка.</p></div>
+          <div id="comments"><p>{"Длинное обсуждение. " * 60}</p></div>
+        </article></main></body></html>"""
+        book = parse_book("post.txt", html.encode(), source_url="https://example.org/post")
+        self.assertEqual(book["title"], "Заголовок публикации")
+        self.assertEqual(book_text(book), f"{prose.strip()}\n\nПоследняя строка.")
+
+    def test_layout_tables_keep_block_structure_and_data_tables(self):
+        html = """<html><body><article><h1>Издание</h1>
+        <table border="0"><tbody><tr><td><table role="presentation">
+          <tr><td><h2>I</h2><p>Начало <em>первой</em> главы.</p></td></tr>
+          <tr><td><p>Здесь данные из источника.</p>
+            <table><tr><th>Год</th><th>Страниц</th></tr><tr><td>1932</td><td>124</td></tr></table>
+          </td></tr>
+        </table></td></tr></tbody></table>
+        </article></body></html>"""
+        book = parse_book("edition.txt", html.encode(), source_url="https://example.org/edition")
+        self.assertEqual([chapter["title"] for chapter in book["chapters"]], ["I"])
+        self.assertEqual(
+            book_text(book),
+            "Начало *первой* главы.\n\nЗдесь данные из источника.\n\n"
+            "| Год | Страниц |\n| --- | --- |\n| 1932 | 124 |",
+        )
+
+    def test_long_web_page_splits_between_blocks_without_losing_text(self):
+        paragraph = "Этот абзац должен остаться целым. " * 310
+        code = "<pre><code>line 1\n\n# This is code\nline 3</code></pre>"
+        html = f"<html><body><article><h1>Книга</h1><p>{paragraph}</p>{code}<p>{paragraph}</p></article></body></html>"
+        book = parse_book("book.txt", html.encode(), source_url="https://example.org/long-read")
+        self.assertEqual([c["title"] for c in book["chapters"]], ["Книга", "Книга · 2"])
+        self.assertEqual(
+            book_text(book),
+            f"{paragraph.strip()}\n\n```\nline 1\n\n# This is code\nline 3\n```\n\n{paragraph.strip()}",
+        )
+
     def test_plain_text_and_markdown_are_not_subject_to_libru_repair(self):
         text = "Слова veknb`r| и cnknb` в этой строке нужно сохранить без изменений."
         for filename in ["book.txt", "book.md"]:
@@ -427,4 +468,39 @@ class BookImportApiTests(unittest.TestCase):
                     "— It costs \\$5, *really*.  \nAre you sure?\n\n"
                     "A wordbreak and a [note](https://vk.ru/stories/notes%20%281%29).",
         }])
+        self.assertEqual(self.client.get(f'/api/books/{book["id"]}').json(), book)
+
+    def test_opentext_archive_import_keeps_diary_entries_and_notes(self):
+        url = "https://opentextnn.ru/man/sartr-zhan-pol-toshnota/"
+        html = """<html><head><title>Открытый текст</title></head><body>
+        <article><div class="bc-content">Главная › Архив</div>
+        <header><h1>Сартр Жан-Поль. Тошнота</h1></header>
+        <div class="entry-content"><table><tr><td><div id="text"><table><tr><td id="maintext">
+        <b>Сартр Жан-Поль. Тошнота (444.59 Kb)</b><div><p align="center"><p>Строка эпиграфа.</p>
+        <h2>От издателей</h2><p align="left"><p>Первый абзац.</p><p>Второй абзац.</p>
+        <h2>Дневник</h2><h3>Понедельник</h3>
+        <p>Запись!<a name="_ftnref1" href="index.html@id=6842#_ftn1"><strong>[1]</strong></a></p>
+        <h3>Вторник</h3><p>Последняя запись.</p>
+        <div id="ftn1"><p><a name="_ftn1" href="index.html@id=6842#_ftnref1">[1]</a> Примечание.</p></div>
+        </div></td></tr></table></div><ul><li>Размещено: 17.10.2017</li><li>Автор: Сартр Ж.-П.</li></ul>
+        </td></tr></table></div></article></body></html>"""
+
+        async_client = httpx.AsyncClient
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, text=html))
+        with patch("backend.app.main._validate_public_url"), patch(
+            "backend.app.main.httpx.AsyncClient", side_effect=lambda **kwargs: async_client(transport=transport, **kwargs),
+        ):
+            response = self.client.post("/api/books/import-url", json={"url": url})
+
+        self.assertEqual(response.status_code, 201, response.text)
+        book = response.json()
+        self.assertEqual((book["title"], book["author"]), ("Сартр Жан-Поль. Тошнота", "Сартр Ж.-П."))
+        self.assertEqual([chapter["title"] for chapter in book["chapters"]], [
+            "Начало", "От издателей", "Дневник · Понедельник", "Вторник", "Примечания",
+        ])
+        self.assertEqual(book_text(book), (
+            "Строка эпиграфа.\n\nПервый абзац.\n\nВторой абзац.\n\n"
+            f"Запись\\![**\\[1\\]**]({url}#_ftn1)\n\nПоследняя запись.\n\n"
+            f"[\\[1\\]]({url}#_ftnref1) Примечание."
+        ))
         self.assertEqual(self.client.get(f'/api/books/{book["id"]}').json(), book)
