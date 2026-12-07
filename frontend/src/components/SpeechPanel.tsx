@@ -1,4 +1,4 @@
-import { Pause, Play, RotateCcw, Sparkles, Volume2, X } from 'lucide-react'
+import { ChevronDown, Pause, Play, Sparkles, Square, Timer, Volume2, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import { api } from '../lib/api'
@@ -8,7 +8,20 @@ import type { TtsVoice } from '../lib/types'
 
 type SpeechStatus = 'idle' | 'loading' | 'speaking' | 'paused'
 type StartMode = 'beginning' | 'visible' | 'selected'
-const FIRST_CHUNK_LENGTH = 480
+type ChapterPlayback = {
+  chunks: SpeechChunk[]
+  voice: string
+  nextChunk: number
+  completedLength: number
+  totalLength: number
+}
+const START_OPTIONS: Record<StartMode, string> = {
+  beginning: 'С начала главы',
+  visible: 'С текущего места на странице',
+  selected: 'С выбранного слова',
+}
+const SLEEP_OPTIONS = [0, 5, 10, 15, 30, 45, 60]
+const FIRST_CHUNK_LENGTH = 360
 const CHUNK_LENGTH = 1200
 
 export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, onPickStart }: {
@@ -34,8 +47,15 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
   const [startElement, setStartElement] = useState<HTMLElement | null>(null)
   const [startExcerpt, setStartExcerpt] = useState('')
   const [picking, setPicking] = useState(false)
+  const [timerOpen, setTimerOpen] = useState(false)
+  const [sleepMinutes, setSleepMinutes] = useState(0)
+  const [readingStarted, setReadingStarted] = useState(false)
 
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const chapterRef = useRef<ChapterPlayback | null>(null)
+  const startSummaryRef = useRef<HTMLElement | null>(null)
+  const timerButtonRef = useRef<HTMLButtonElement | null>(null)
+  const sleepDeadlineRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
   const objectUrlRef = useRef<string | null>(null)
   const finishCurrentRef = useRef<(() => void) | null>(null)
@@ -132,12 +152,34 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
 
   const stop = () => {
     cancelPlayback()
+    chapterRef.current = null
+    setReadingStarted(false)
     setStatus('idle')
     setProgress(0)
+    setError('')
     setPreviewing(false)
   }
 
   useEffect(() => () => cancelPlayback(), [])
+
+  useEffect(() => {
+    if (!readingStarted || !sleepMinutes) return
+    const duration = sleepMinutes * 60_000
+    sleepDeadlineRef.current = Date.now() + duration
+    const timeout = setTimeout(stop, duration)
+    return () => {
+      clearTimeout(timeout)
+      sleepDeadlineRef.current = 0
+    }
+  }, [readingStarted, sleepMinutes])
+
+  useEffect(() => { if (!open) setTimerOpen(false) }, [open])
+
+  const stopIfTimerExpired = () => {
+    if (!sleepDeadlineRef.current || Date.now() < sleepDeadlineRef.current) return false
+    stop()
+    return true
+  }
 
   useEffect(() => {
     if (!open || status !== 'idle' || !selectedVoice || !contentRef.current) return
@@ -161,7 +203,7 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
       if (event instanceof KeyboardEvent && event.key !== 'Enter' && event.key !== ' ') return
       const element = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-speech-word], .katex') : null
       if (!element || !root.contains(element)) return
-      const chunks = collectSpeechChunks(root, 1250, element, 1250, 1)
+      const chunks = collectSpeechChunks(root, CHUNK_LENGTH, element, FIRST_CHUNK_LENGTH, 1)
       if (!chunks.length) return
       event.preventDefault()
       event.stopPropagation()
@@ -194,8 +236,18 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     }
   }, [picking, contentRef, onOpen])
 
+  const chooseStartMode = (mode: StartMode) => {
+    if (mode === 'selected') {
+      stop()
+      setPicking(true)
+      onPickStart()
+    } else {
+      setStartMode(mode)
+    }
+  }
+
   const playAudio = async (blob: Blob, token: number, words: TimedSpeechWord[] = [], onProgress?: (fraction: number) => void) => {
-    if (token !== runRef.current) return
+    if (token !== runRef.current || stopIfTimerExpired()) return
     wordsRef.current = words
     // Keep autoplay permission on the same player across fragment changes.
     const audio = audioRef.current ??= new Audio()
@@ -207,13 +259,20 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     await new Promise<void>((resolve, reject) => {
       finishCurrentRef.current = resolve
       audio.onplaying = () => {
+        if (stopIfTimerExpired()) return
+        if (onProgress) setReadingStarted(true)
         setStatus('speaking')
         setError(onProgress && !words.length ? 'Сервис не вернул метки слов. Чтение продолжится без подсветки.' : '')
         followAudio()
       }
-      audio.onpause = () => { cancelFrame(); syncHighlight() }
+      audio.onpause = () => {
+        cancelFrame()
+        syncHighlight()
+        if (audio.paused && !audio.ended) setStatus('paused')
+      }
       audio.onseeked = syncHighlight
       audio.ontimeupdate = () => {
+        if (stopIfTimerExpired()) return
         syncHighlight()
         if (Number.isFinite(audio.duration) && audio.duration > 0) onProgress?.(audio.currentTime / audio.duration)
       }
@@ -232,7 +291,43 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     if (token === runRef.current) clearAudio()
   }
 
-  const start = async () => {
+  const playChapter = async (chapter: ChapterPlayback) => {
+    const token = runRef.current
+    const controller = new AbortController()
+    abortRef.current = controller
+    setError('')
+    setStatus('loading')
+    const updateProgress = (length: number) => setProgress(Math.round((length / chapter.totalLength) * 100))
+    const load = (chunk: SpeechChunk) => bufferRef.current!.load(chunk.text, chapter.voice)
+    try {
+      for await (const { chunk, narration } of bufferedSpeech(chapter.chunks.slice(chapter.nextChunk), load, controller.signal)) {
+        if (token !== runRef.current) return
+        const words = alignSpeechBoundaries(chunk, narration.boundaries)
+        await playAudio(narration.blob, token, words,
+          (fraction) => updateProgress(chapter.completedLength + fraction * chunk.text.length))
+        if (token !== runRef.current) return
+        chapter.nextChunk += 1
+        chapter.completedLength += chunk.text.length
+        updateProgress(chapter.completedLength)
+        setStatus('loading')
+      }
+      if (token === runRef.current) {
+        chapterRef.current = null
+        setReadingStarted(false)
+        setStatus('idle')
+      }
+    } catch (e) {
+      if (token !== runRef.current) return
+      cancelPlayback()
+      updateProgress(chapter.completedLength)
+      setStatus('paused')
+      setError(e instanceof Error ? e.message : 'Не удалось загрузить озвучивание')
+    } finally {
+      if (token === runRef.current) abortRef.current = null
+    }
+  }
+
+  const start = () => {
     if (!selectedVoice || !contentRef.current) return
     const from = startMode === 'visible' ? firstVisibleSpeechElement(contentRef.current) : startMode === 'selected' ? startElement : null
     if (startMode !== 'beginning' && !from) {
@@ -243,38 +338,20 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     if (!chunks.length) { setError('Выберите другое слово для начала чтения.'); return }
     cancelPlayback(true)
     setProgress(0)
-    setPreviewing(false)
-    const token = runRef.current
-    const controller = new AbortController()
-    abortRef.current = controller
-    setError('')
-    setStatus('loading')
-    const totalLength = chunks.reduce((sum, chunk) => sum + chunk.text.length, 0)
-    let completedLength = 0
-    const load = (chunk: SpeechChunk) => bufferRef.current!.load(chunk.text, selectedVoice.id)
-    try {
-      for await (const { chunk, narration } of bufferedSpeech(chunks, load, controller.signal)) {
-        if (token !== runRef.current) return
-        const words = alignSpeechBoundaries(chunk, narration.boundaries)
-        await playAudio(narration.blob, token, words,
-          (fraction) => setProgress(Math.round(((completedLength + fraction * chunk.text.length) / totalLength) * 100)))
-        if (token !== runRef.current) return
-        completedLength += chunk.text.length
-        setProgress(Math.round((completedLength / totalLength) * 100))
-        setStatus('loading')
-      }
-      if (token === runRef.current) setStatus('idle')
-    } catch (e) {
-      if (token !== runRef.current) return
-      cancelPlayback()
-      setStatus('idle')
-      setError(e instanceof Error ? e.message : 'Не удалось запустить озвучивание')
-    } finally {
-      if (token === runRef.current) abortRef.current = null
+    const chapter = {
+      chunks, voice: selectedVoice.id, nextChunk: 0, completedLength: 0,
+      totalLength: chunks.reduce((sum, chunk) => sum + chunk.text.length, 0),
     }
+    chapterRef.current = chapter
+    void playChapter(chapter)
   }
 
   const togglePause = () => {
+    if (stopIfTimerExpired()) return
+    if (status === 'paused' && !objectUrlRef.current && chapterRef.current) {
+      void playChapter(chapterRef.current)
+      return
+    }
     const audio = audioRef.current
     if (!audio) return
     if (status === 'paused') {
@@ -335,16 +412,29 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
       </div>
       <div className="speech-progress"><i style={{ width: `${progress}%` }} /></div>
 
-      <label className="speech-field">
-        <span>Начать чтение</span>
-        <select aria-label="Начать чтение" value={startMode} onChange={(e) => setStartMode(e.target.value as StartMode)}>
-          <option value="beginning">С начала главы</option>
-          <option value="visible">С текущего места на странице</option>
-          <option value="selected" disabled={!startElement}>С выбранного слова</option>
-        </select>
-      </label>
-      <div className="speech-start-controls">
-        <button className="btn ghost" onClick={() => { stop(); setPicking(true); onPickStart() }}>Выбрать слово в тексте</button>
+      <div className="speech-field" role="group" aria-labelledby="speech-start-label">
+        <span id="speech-start-label">Начать чтение</span>
+        <details className="speech-start-menu" onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false
+        }} onKeyDown={(e) => {
+          if (e.key !== 'Escape' || !e.currentTarget.open) return
+          e.stopPropagation()
+          e.currentTarget.open = false
+          startSummaryRef.current?.focus()
+        }}>
+          <summary ref={startSummaryRef}>
+            {START_OPTIONS[startMode]} <ChevronDown size={16} aria-hidden="true" />
+          </summary>
+          <div className="speech-start-options">
+            {(Object.keys(START_OPTIONS) as StartMode[]).map((mode) => (
+              <button type="button" key={mode} aria-pressed={mode === startMode} onClick={(e) => {
+                e.currentTarget.closest('details')!.open = false
+                startSummaryRef.current?.focus()
+                chooseStartMode(mode)
+              }}>{START_OPTIONS[mode]}</button>
+            ))}
+          </div>
+        </details>
         {startMode === 'selected' && <p className="speech-start-excerpt">«{startExcerpt}…»</p>}
         {startMode === 'visible' && <p className="speech-start-excerpt">Чтение начнётся с первого видимого слова при запуске.</p>}
       </div>
@@ -369,11 +459,34 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
       {error && <div className="speech-error" role="status">{error}</div>}
 
       <div className="speech-actions">
-        <button className="btn primary" onClick={status === 'idle' ? start : status === 'loading' ? stop : togglePause}>
-          {status === 'speaking' ? <Pause size={17} /> : status === 'loading' ? <RotateCcw size={17} /> : <Play size={17} />}
-          {status === 'paused' ? 'Продолжить' : status === 'speaking' ? 'Пауза' : status === 'loading' ? 'Отменить' : startMode === 'beginning' ? 'Читать главу' : 'Читать отсюда'}
+        <button className="btn primary" onClick={status === 'idle' ? start : togglePause}
+          disabled={status === 'loading' || (status === 'idle' && !selectedVoice)}>
+          {status === 'speaking' ? <Pause size={17} /> : status === 'loading' ? <i className="spinner" aria-hidden="true" /> : <Play size={17} />}
+          {status === 'paused' ? 'Продолжить' : status === 'speaking' ? 'Пауза' : status === 'loading' ? 'Загрузка…' : startMode === 'beginning' ? 'Читать главу' : 'Читать отсюда'}
         </button>
-        <button className="btn ghost" onClick={stop} disabled={status === 'idle'}><RotateCcw size={16} /> Стоп</button>
+        <button className="btn ghost speech-icon-action" onClick={stop} disabled={status === 'idle'} aria-label="Стоп" title="Стоп">
+          <Square size={15} fill="currentColor" aria-hidden="true" />
+        </button>
+        <button ref={timerButtonRef} className={`btn ghost speech-icon-action${sleepMinutes ? ' timer-active' : ''}`}
+          onClick={() => setTimerOpen(!timerOpen)} aria-expanded={timerOpen} aria-controls="speech-timer-options"
+          aria-label="Таймер остановки" title={sleepMinutes ? `Таймер остановки · ${sleepMinutes} мин` : 'Таймер остановки'}>
+          <Timer size={19} aria-hidden="true" />
+        </button>
+      </div>
+      <div id="speech-timer-options" className="speech-timer-options" role="group" aria-label="Время до остановки" hidden={!timerOpen}
+        onKeyDown={(e) => {
+          if (e.key !== 'Escape') return
+          e.stopPropagation()
+          setTimerOpen(false)
+          timerButtonRef.current?.focus()
+        }}>
+        {SLEEP_OPTIONS.map((minutes) => (
+          <button type="button" key={minutes} aria-pressed={minutes === sleepMinutes} onClick={() => {
+            setSleepMinutes(minutes)
+            setTimerOpen(false)
+            timerButtonRef.current?.focus()
+          }}>{minutes ? `${minutes} мин` : 'Без таймера'}</button>
+        ))}
       </div>
       <p className="speech-note">Озвучивание создаётся neural-сервисом на сервере, поэтому для диктора нужен интернет.</p>
     </aside>

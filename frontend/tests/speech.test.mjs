@@ -67,21 +67,18 @@ test('Base64 audio retains its bytes and MIME type', async () => {
 
 const narration = (text) => ({ audio: Buffer.from(text).toString('base64'), boundaries: [{ text, start: 0, duration: 1 }] })
 
-test('playback waits for the opening buffer and keeps requests ahead in chapter order', async () => {
+test('playback starts as soon as the first fragment is ready and prefetches in chapter order', async () => {
   const chunks = ['one', 'two', 'three', 'four', 'five'].map((text) => ({ text, words: [] }))
   const requests = new Map()
   const queue = bufferedSpeech(chunks, ({ text }) => new Promise((resolve) => requests.set(text, resolve)), new AbortController().signal)
-  let started = false
-  const opening = queue.next().then((result) => { started = true; return result.value })
+  const opening = queue.next()
   assert.deepEqual([...requests.keys()], ['one', 'two', 'three'])
   requests.get('one')('audio 1')
-  await new Promise((resolve) => setImmediate(resolve))
-  assert.equal(started, false)
-  requests.get('two')('audio 2')
-  assert.deepEqual(await opening, { chunk: chunks[0], narration: 'audio 1' })
+  assert.deepEqual((await opening).value, { chunk: chunks[0], narration: 'audio 1' })
   assert.ok(requests.has('four'))
   requests.get('four')('audio 4')
   requests.get('three')('audio 3')
+  requests.get('two')('audio 2')
   assert.equal((await queue.next()).value.narration, 'audio 2')
   requests.get('five')('audio 5')
   for (const index of [2, 3, 4]) assert.equal((await queue.next()).value.chunk, chunks[index])

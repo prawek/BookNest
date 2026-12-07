@@ -141,9 +141,6 @@ export async function* bufferedSpeech<T>(
 
   signal.throwIfAborted()
   for (let index = 0; index < SPEECH_LOOKAHEAD; index += 1) preload(index)
-  // Give the opening fragment a ready successor. If prefetch fails, the
-  // opening can still play while the next fragment is requested again.
-  await Promise.all([pending.get(0), pending.get(1)?.catch(() => undefined)])
   for (const [index, chunk] of chunks.entries()) {
     signal.throwIfAborted()
     const request = pending.get(index)!
