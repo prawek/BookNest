@@ -10,28 +10,35 @@
     <script>
       (() => {
         const root = document.documentElement
-        let theme = 'system', style = 'liquid', readerTheme = null, pageThemes = {}
+        let theme = 'system', style = 'liquid', readerTheme = null, pageThemes = {}, pageColors = {}
         try {
           theme = localStorage.getItem('booknest-ui-theme') || theme
           style = localStorage.getItem('booknest-ui-style') || style
+          pageColors = JSON.parse(localStorage.getItem('booknest-page-colors') || '{}') || {}
           readerTheme = localStorage.getItem('booknest-reader-theme')
           pageThemes = JSON.parse(localStorage.getItem('booknest-page-themes') || '{}') || {}
         } catch {}
         theme = ['light', 'dark', 'system'].includes(theme) ? theme : 'system'
         const dark = theme === 'dark' || (theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches)
-        root.dataset.uiTheme = ['light', 'dark', 'system'].includes(theme) ? theme : 'system'
+        root.dataset.uiTheme = theme
         root.dataset.uiStyle = ['soft', 'glass', 'liquid', 'minimal'].includes(style) ? style : 'liquid'
         root.dataset.resolvedTheme = dark ? 'dark' : 'light'
-        root.style.colorScheme = dark ? 'dark' : 'light'
-        const pages = { paper: ['#f4efe5', '#2f2c27'], ivory: ['#ece8dc', '#292823'], sepia: ['#d9cbb4', '#4b3c2e'], night: ['#1b1c1b', '#d9d7d0'], midnight: ['#111821', '#d6dce1'], dusk: ['#231d1b', '#e4d5c5'] }
+        const pages = { paper: '#f4efe5', ivory: '#ece8dc', sepia: '#d9cbb4', night: '#1b1c1b', midnight: '#111821', dusk: '#231d1b' }
         const allowed = dark ? ['night', 'midnight', 'dusk'] : ['paper', 'ivory', 'sepia']
-        const saved = pageThemes[dark ? 'dark' : 'light']
+        const saved = pageThemes[root.dataset.resolvedTheme]
         const pageTheme = allowed.includes(saved) ? saved : allowed.includes(readerTheme) ? readerTheme : allowed[0]
-        root.dataset.pageTheme = pageTheme
-        const colors = pages[pageTheme]
-        root.style.setProperty('--boot-bg', colors[0])
-        root.style.setProperty('--boot-ink', colors[1])
-        document.querySelector('meta[name="theme-color"]').content = colors[0]
+        const colors = pageColors[root.dataset.resolvedTheme]
+        const valid = value => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)
+        const custom = valid(colors?.background) && valid(colors?.accent)
+        const background = custom ? colors.background : pages[pageTheme]
+        const [r, g, b] = background.slice(1).match(/../g).map(channel => parseInt(channel, 16))
+        const pageDark = 0.299 * r + 0.587 * g + 0.114 * b < 128
+        root.dataset.pageTone = pageDark ? 'dark' : 'light'
+        root.style.colorScheme = root.dataset.pageTone
+        root.style.setProperty('--boot-bg', background)
+        root.style.setProperty('--boot-ink', pageDark ? '#e4e2dc' : '#2f2c27')
+        if (custom) root.style.setProperty('--reader-accent', colors.accent)
+        document.querySelector('meta[name="theme-color"]').content = background
       })()
     </script>
     <style>

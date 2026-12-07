@@ -211,9 +211,9 @@ export default function ReaderPage() {
     setBookmarks((prev) => [mark, ...prev])
   }
 
-  if (loading || !preferencesLoaded) return <LoadingScreen readerTheme={settings.theme} />
+  if (loading || !preferencesLoaded) return <LoadingScreen />
   if (error || !book || !chapter) return (
-    <div className={`reader-error theme-${settings.theme}`}><BookOpen size={34} /><h2>Не удалось открыть книгу</h2><p>{error || 'Книга не найдена'}</p><button className="btn primary" onClick={() => navigate('/')}>В библиотеку</button></div>
+    <div className="reader-error"><BookOpen size={34} /><h2>Не удалось открыть книгу</h2><p>{error || 'Книга не найдена'}</p><button className="btn primary" onClick={() => navigate('/')}>В библиотеку</button></div>
   )
 
   const readerVars = {
@@ -225,7 +225,7 @@ export default function ReaderPage() {
   } as React.CSSProperties
 
   return (
-    <div className={`reader-shell theme-${settings.theme} font-${settings.fontFamily} ${focusActive ? 'focus-mode' : ''}`} style={readerVars}>
+    <div className={`reader-shell font-${settings.fontFamily} ${focusActive ? 'focus-mode' : ''}`} style={readerVars}>
       <div className="reader-progress-top"><i style={{ width: `${overall}%` }} /></div>
 
       {focusActive && <button className="focus-exit" onClick={exitFocus} aria-label="Выйти из режима фокусировки" title="Выйти из режима фокусировки (F или Esc)">

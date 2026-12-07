@@ -31,7 +31,6 @@ export type Bookmark = {
 }
 
 export type ReaderSettings = {
-  theme: 'paper' | 'ivory' | 'sepia' | 'night' | 'midnight' | 'dusk'
   fontFamily: 'literata' | 'georgia' | 'sans' | 'humanist' | 'mono'
   fontSize: number
   lineHeight: number
@@ -45,11 +44,14 @@ export type ReaderSettings = {
 export type AppTheme = 'system' | 'light' | 'dark'
 export type AppStyle = 'soft' | 'glass' | 'liquid' | 'minimal'
 export type ResolvedTheme = 'light' | 'dark'
-export type PageTheme = ReaderSettings['theme']
+export type PageColors = { background: string; accent: string }
 export type AppearancePreferences = ReaderSettings & {
   uiTheme?: AppTheme
   uiStyle?: AppStyle
-  pageThemes?: Partial<Record<ResolvedTheme, PageTheme>>
+  pageColors?: Partial<Record<ResolvedTheme, PageColors>>
+  // Older clients saved palette names instead of colors.
+  theme?: string
+  pageThemes?: Partial<Record<ResolvedTheme, string>>
 }
 
 

@@ -1,9 +1,9 @@
 import { AlignJustify, AlignLeft, Minus, Plus, X } from 'lucide-react'
-import { useEffect, useId, useRef } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { ReaderSettings } from '../lib/types'
 import AppearanceControl from './AppearanceControl'
 import { useAppearance } from '../lib/theme'
-import { MAX_READER_FONT_SIZE, MIN_READER_FONT_SIZE, PAGE_THEMES } from '../lib/appearance'
+import { DEFAULT_COLORS, isHexColor, MAX_READER_FONT_SIZE, MIN_READER_FONT_SIZE } from '../lib/appearance'
 
 const FONTS: { key: ReaderSettings['fontFamily']; name: string; sample: string }[] = [
   { key: 'literata', name: 'Книжный', sample: 'Aa' },
@@ -12,6 +12,31 @@ const FONTS: { key: ReaderSettings['fontFamily']; name: string; sample: string }
   { key: 'sans', name: 'Sans', sample: 'Aa' },
   { key: 'mono', name: 'Mono', sample: 'Aa' },
 ]
+
+function ColorField({ label, value, onChange }: { label: string; value: string; onChange: (color: string) => void }) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const id = useId()
+  return (
+    <div className="color-field">
+      <label htmlFor={id}>{label}</label>
+      <div className="color-inputs">
+        <input id={id} type="color" value={value} onChange={(event) => onChange(event.target.value)} />
+        <input
+          type="text" aria-label={`${label} в HEX`} spellCheck={false} autoComplete="off"
+          value={draft ?? value} maxLength={7}
+          onChange={(event) => {
+            const text = event.target.value
+            setDraft(text)
+            const hex = text.startsWith('#') ? text : '#' + text
+            if (isHexColor(hex)) onChange(hex.toLowerCase())
+          }}
+          onBlur={() => setDraft(null)}
+          onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur() }}
+        />
+      </div>
+    </div>
+  )
+}
 
 export default function ReaderSettingsPanel({
   open,
@@ -26,10 +51,9 @@ export default function ReaderSettingsPanel({
   onClose: () => void
   inReader?: boolean
 }) {
-  const { resolvedTheme } = useAppearance()
+  const { resolvedTheme, colors, setColors } = useAppearance()
   const headingId = useId()
   const closeRef = useRef<HTMLButtonElement>(null)
-  const themes = PAGE_THEMES.filter((theme) => theme.mode === resolvedTheme)
   const set = <K extends keyof ReaderSettings>(key: K, value: ReaderSettings[K]) => onChange({ ...settings, [key]: value })
 
   useEffect(() => {
@@ -54,14 +78,14 @@ export default function ReaderSettingsPanel({
           <AppearanceControl />
         </div>
 
-        <div className="setting-section">
-          <label>Тема страницы книги</label>
-          <div className="theme-grid" style={{ gridTemplateColumns: `repeat(${themes.length}, minmax(0, 1fr))` }}>
-            {themes.map((theme) => (
-              <button key={theme.key} className={`theme-chip ${theme.key} ${settings.theme === theme.key ? 'active' : ''}`} aria-pressed={settings.theme === theme.key} onClick={() => set('theme', theme.key)}>
-                <i /> <span>{theme.name}</span>
-              </button>
-            ))}
+        <div className="setting-section" key={resolvedTheme}>
+          <div className="setting-label">
+            <span>Цвета</span>
+            <button type="button" className="reset-colors" onClick={() => setColors(DEFAULT_COLORS[resolvedTheme])}>Сбросить цвета</button>
+          </div>
+          <div className="color-fields">
+            <ColorField label="Цвет страницы" value={colors.background} onChange={(background) => setColors({ ...colors, background })} />
+            <ColorField label="Акцентный цвет" value={colors.accent} onChange={(accent) => setColors({ ...colors, accent })} />
           </div>
         </div>
 

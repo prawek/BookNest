@@ -34,6 +34,10 @@ class AppearancePreferencesTests(unittest.TestCase):
         settings.update({
             'theme': 'midnight', 'uiTheme': 'dark', 'uiStyle': 'liquid',
             'pageThemes': {'light': 'sepia', 'dark': 'midnight'},
+            'pageColors': {
+                'light': {'background': '#ffeded', 'accent': '#9a2356'},
+                'dark': {'background': '#172637', 'accent': '#b3caff'},
+            },
             'fontFamily': 'mono', 'fontSize': 27,
         })
         response = self.client.put('/api/preferences', json={'settings': settings})
@@ -47,3 +51,4 @@ class AppearancePreferencesTests(unittest.TestCase):
         self.assertEqual(loaded, settings)
         self.assertEqual(loaded['fontSize'], 27)
         self.assertEqual(loaded['pageThemes']['dark'], 'midnight')
+        self.assertEqual(loaded['pageColors']['dark']['accent'], '#b3caff')
