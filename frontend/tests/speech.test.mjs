@@ -72,10 +72,10 @@ test('playback starts as soon as the first fragment is ready and prefetches in c
   const requests = new Map()
   const queue = bufferedSpeech(chunks, ({ text }) => new Promise((resolve) => requests.set(text, resolve)), new AbortController().signal)
   const opening = queue.next()
-  assert.deepEqual([...requests.keys()], ['one', 'two', 'three'])
+  assert.deepEqual([...requests.keys()], ['one'])
   requests.get('one')('audio 1')
   assert.deepEqual((await opening).value, { chunk: chunks[0], narration: 'audio 1' })
-  assert.ok(requests.has('four'))
+  assert.deepEqual([...requests.keys()], ['one', 'two', 'three', 'four'])
   requests.get('four')('audio 4')
   requests.get('three')('audio 3')
   requests.get('two')('audio 2')
@@ -199,4 +199,30 @@ test('a short opening chunk preserves all text and selected word offsets', () =>
     globalThis.HTMLElement = oldElement
     globalThis.Node = oldNode
   }
+})
+
+test('local WAV narration preserves audio MIME type rather than treating it as MP3', async () => {
+  const local = { ...narration('wave'), mime_type: 'audio/wav' }
+  const buffer = new NarrationBuffer(async () => local)
+  const audio = await buffer.load('wave', 'piper-auto')
+  assert.equal(audio.blob.type, 'audio/wav')
+  assert.equal(await audio.blob.text(), 'wave')
+})
+
+test('warm next-chapter audio is reused after navigation, without a second synthesis', async () => {
+  const calls = []
+  const buffer = new NarrationBuffer(async (text) => { calls.push(text); return narration(text) })
+  const load = (chunk) => buffer.load(chunk.text, 'piper-auto')
+  const signal = new AbortController().signal
+  const pages = [['page 1 fragment 1', 'page 1 fragment 2'], ['page 2 fragment 1', 'page 2 fragment 2']]
+  const visited = []
+  for (const [pageIndex, page] of pages.entries()) {
+    const chunks = page.map((text) => ({ text, words: [] }))
+    for await (const { chunk } of bufferedSpeech(chunks, load, signal)) {
+      if (pageIndex === 0) await buffer.load(pages[1][0], 'piper-auto')
+      visited.push(chunk.text)
+    }
+  }
+  assert.deepEqual(visited, pages.flat())
+  assert.equal(calls.filter((text) => text === 'page 2 fragment 1').length, 1)
 })

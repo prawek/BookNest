@@ -60,8 +60,8 @@ export type TtsVoice = {
   name: string
   language: string
   description: string
-  gender: 'female' | 'male'
+  gender: 'female' | 'male' | 'auto'
 }
 
 export type TtsWordBoundary = { start: number; duration: number; text: string }
-export type TtsNarration = { audio: string; boundaries: TtsWordBoundary[] }
+export type TtsNarration = { audio: string; mime_type?: string; boundaries: TtsWordBoundary[] }

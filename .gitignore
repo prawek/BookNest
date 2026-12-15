@@ -17,3 +17,6 @@ frontend/dist/
 # Environment
 .env
 .env.*
+
+# Offline neural voice weights (prepared by setup)
+voices/

@@ -118,9 +118,9 @@ export function speechWordAt(words: TimedSpeechWord[], time: number): TimedSpeec
   return word && time < word.start + word.duration ? word : undefined
 }
 
-export function narrationBlob(base64: string): Blob {
+export function narrationBlob(base64: string, mimeType = 'audio/mpeg'): Blob {
   const bytes = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0))
-  return new Blob([bytes], { type: 'audio/mpeg' })
+  return new Blob([bytes], { type: mimeType })
 }
 
 export type BufferedNarration = { blob: Blob; boundaries: TtsWordBoundary[] }
@@ -140,7 +140,7 @@ export async function* bufferedSpeech<T>(
   }
 
   signal.throwIfAborted()
-  for (let index = 0; index < SPEECH_LOOKAHEAD; index += 1) preload(index)
+  preload(0)
   for (const [index, chunk] of chunks.entries()) {
     signal.throwIfAborted()
     const request = pending.get(index)!
@@ -150,7 +150,11 @@ export async function* bufferedSpeech<T>(
     }))
     signal.throwIfAborted()
     pending.delete(index)
-    preload(index + SPEECH_LOOKAHEAD)
+    if (index === 0) {
+      for (let next = 1; next <= SPEECH_LOOKAHEAD; next += 1) preload(next)
+    } else {
+      preload(index + SPEECH_LOOKAHEAD)
+    }
     yield { chunk, narration }
   }
 }
@@ -161,10 +165,10 @@ export class NarrationBuffer {
   private cache = new Map<string, BufferedNarration>()
   private pending = new Map<string, { controller: AbortController; promise: Promise<BufferedNarration> }>()
   private bytes = 0
-  private fetchNarration: (text: string, voice: string, signal: AbortSignal) => Promise<{ audio: string; boundaries: TtsWordBoundary[] }>
+  private fetchNarration: (text: string, voice: string, signal: AbortSignal) => Promise<{ audio: string; mime_type?: string; boundaries: TtsWordBoundary[] }>
   private maxBytes: number
 
-  constructor(fetchNarration: (text: string, voice: string, signal: AbortSignal) => Promise<{ audio: string; boundaries: TtsWordBoundary[] }>, maxBytes = 12 * 1024 * 1024) {
+  constructor(fetchNarration: (text: string, voice: string, signal: AbortSignal) => Promise<{ audio: string; mime_type?: string; boundaries: TtsWordBoundary[] }>, maxBytes = 32 * 1024 * 1024) {
     this.fetchNarration = fetchNarration
     this.maxBytes = maxBytes
   }
@@ -182,7 +186,7 @@ export class NarrationBuffer {
     const controller = new AbortController()
     const promise = this.fetchNarration(text, voice, controller.signal).then((result) => {
       controller.signal.throwIfAborted()
-      const narration = { blob: narrationBlob(result.audio), boundaries: result.boundaries }
+      const narration = { blob: narrationBlob(result.audio, result.mime_type), boundaries: result.boundaries }
       if (narration.blob.size <= this.maxBytes) {
         this.cache.set(key, narration)
         this.bytes += narration.blob.size

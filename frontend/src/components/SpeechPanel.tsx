@@ -1,8 +1,8 @@
 import { ChevronDown, Pause, Play, Sparkles, Square, Timer, Volume2, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import { api } from '../lib/api'
-import { alignSpeechBoundaries, bufferedSpeech, collectSpeechChunks, firstVisibleSpeechElement, NarrationBuffer, SPEECH_LOOKAHEAD, speechWordAt } from '../lib/speech'
+import { alignSpeechBoundaries, bufferedSpeech, collectSpeechChunks, firstVisibleSpeechElement, NarrationBuffer, speechWordAt } from '../lib/speech'
 import type { SpeechChunk, TimedSpeechWord } from '../lib/speech'
 import type { TtsVoice } from '../lib/types'
 
@@ -21,19 +21,25 @@ const START_OPTIONS: Record<StartMode, string> = {
   selected: 'С выбранного слова',
 }
 const SLEEP_OPTIONS = [0, 5, 10, 15, 30, 45, 60]
-const FIRST_CHUNK_LENGTH = 360
-const CHUNK_LENGTH = 1200
+const FIRST_CHUNK_LENGTH = 160
+const CHUNK_LENGTH = 540
 
-export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, onPickStart }: {
+export default function SpeechPanel({ open, title, contentRef, nextContentRef, chapterIndex, hasNextChapter, onAdvanceChapter, onActiveChange, onFinishBook, onClose, onOpen, onPickStart }: {
   open: boolean
   title: string
   contentRef: RefObject<HTMLElement | null>
+  nextContentRef: RefObject<HTMLElement | null>
+  chapterIndex: number
+  hasNextChapter: boolean
+  onAdvanceChapter: () => void
+  onActiveChange: (active: boolean) => void
+  onFinishBook: () => void
   onClose: () => void
   onOpen: () => void
   onPickStart: () => void
 }) {
   const [voices, setVoices] = useState<TtsVoice[]>([])
-  const [voiceId, setVoiceId] = useState(() => localStorage.getItem('booknest-neural-voice') || 'ru-RU-SvetlanaNeural')
+  const [voiceId, setVoiceId] = useState(() => localStorage.getItem('booknest-voice-v2') || 'silero56-xenia')
   const [rate, setRate] = useState(() => {
     const saved = Number(localStorage.getItem('booknest-tts-rate') || '1')
     return Number.isFinite(saved) ? Math.max(0.7, Math.min(1.35, saved)) : 1
@@ -51,6 +57,9 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
   const [sleepMinutes, setSleepMinutes] = useState(0)
   const [readingStarted, setReadingStarted] = useState(false)
 
+  const previousChapterRef = useRef(chapterIndex)
+  const transitionRef = useRef<{ index: number; voice: string } | null>(null)
+  const followedRef = useRef<HTMLElement | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const chapterRef = useRef<ChapterPlayback | null>(null)
   const startSummaryRef = useRef<HTMLElement | null>(null)
@@ -87,7 +96,7 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     rateRef.current = rate
     if (audioRef.current) audioRef.current.playbackRate = rate
   }, [rate])
-  useEffect(() => { localStorage.setItem('booknest-neural-voice', voiceId) }, [voiceId])
+  useEffect(() => { localStorage.setItem('booknest-voice-v2', voiceId) }, [voiceId])
   useEffect(() => {
     localStorage.setItem('booknest-tts-highlight', String(highlightEnabled))
     highlightEnabledRef.current = highlightEnabled
@@ -103,8 +112,20 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
 
   const syncHighlight = () => {
     const audio = audioRef.current
-    const word = audio && !audio.ended && highlightEnabledRef.current ? speechWordAt(wordsRef.current, audio.currentTime) : undefined
-    setHighlighted(word?.elements ?? [])
+    const word = audio && !audio.ended ? speechWordAt(wordsRef.current, audio.currentTime) : undefined
+    setHighlighted(highlightEnabledRef.current ? word?.elements ?? [] : [])
+    const element = word?.elements[0]
+    if (element && element !== followedRef.current && audio && !audio.paused) {
+      followedRef.current = element
+      const scroller = element.closest('.reading-scroll')
+      if (scroller) {
+        const rect = element.getBoundingClientRect()
+        const viewport = scroller.getBoundingClientRect()
+        if (rect.bottom > viewport.bottom - 30 || rect.top < viewport.top + 10) {
+          scroller.scrollTop += rect.top - viewport.top - scroller.clientHeight / 3
+        }
+      }
+    }
   }
 
   const cancelFrame = () => {
@@ -126,6 +147,7 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
   const clearAudio = () => {
     cancelFrame()
     wordsRef.current = []
+    followedRef.current = null
     setHighlighted([])
     const audio = audioRef.current
     if (audio && objectUrlRef.current) {
@@ -153,6 +175,8 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
   const stop = () => {
     cancelPlayback()
     chapterRef.current = null
+    transitionRef.current = null
+    onActiveChange(false)
     setReadingStarted(false)
     setStatus('idle')
     setProgress(0)
@@ -180,15 +204,6 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     stop()
     return true
   }
-
-  useEffect(() => {
-    if (!open || status !== 'idle' || !selectedVoice || !contentRef.current) return
-    bufferRef.current!.cancelPending()
-    const from = startMode === 'visible' ? firstVisibleSpeechElement(contentRef.current) : startMode === 'selected' ? startElement : null
-    if (startMode !== 'beginning' && !from) return
-    const chunks = collectSpeechChunks(contentRef.current, CHUNK_LENGTH, from, FIRST_CHUNK_LENGTH, SPEECH_LOOKAHEAD)
-    chunks.forEach((chunk) => { void bufferRef.current!.load(chunk.text, selectedVoice.id).catch(() => undefined) })
-  }, [open, selectedVoice?.id, startMode, startElement, contentRef])
 
   useEffect(() => {
     const root = contentRef.current
@@ -302,6 +317,11 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     try {
       for await (const { chunk, narration } of bufferedSpeech(chapter.chunks.slice(chapter.nextChunk), load, controller.signal)) {
         if (token !== runRef.current) return
+        // Prepare the opening of the next chapter while the last two fragments play.
+        if (chapter.nextChunk >= chapter.chunks.length - 2 && nextContentRef.current && hasNextChapter) {
+          const next = collectSpeechChunks(nextContentRef.current, CHUNK_LENGTH, null, FIRST_CHUNK_LENGTH, 1)[0]
+          if (next) void bufferRef.current!.load(next.text, chapter.voice).catch(() => undefined)
+        }
         const words = alignSpeechBoundaries(chunk, narration.boundaries)
         await playAudio(narration.blob, token, words,
           (fraction) => updateProgress(chapter.completedLength + fraction * chunk.text.length))
@@ -313,8 +333,16 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
       }
       if (token === runRef.current) {
         chapterRef.current = null
-        setReadingStarted(false)
-        setStatus('idle')
+        if (hasNextChapter && !stopIfTimerExpired()) {
+          transitionRef.current = { index: chapterIndex + 1, voice: chapter.voice }
+          setStatus('loading')
+          onAdvanceChapter()
+        } else if (token === runRef.current) {
+          setReadingStarted(false)
+          onActiveChange(false)
+          setStatus('idle')
+          onFinishBook()
+        }
       }
     } catch (e) {
       if (token !== runRef.current) return
@@ -327,6 +355,22 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     }
   }
 
+  const beginChapter = (voice: string, from: HTMLElement | null = null) => {
+    if (!contentRef.current) return false
+    const chunks = collectSpeechChunks(contentRef.current, CHUNK_LENGTH, from, FIRST_CHUNK_LENGTH)
+    if (!chunks.length) return false
+    cancelPlayback(true)
+    setProgress(0)
+    const chapter = {
+      chunks, voice, nextChunk: 0, completedLength: 0,
+      totalLength: chunks.reduce((sum, chunk) => sum + chunk.text.length, 0),
+    }
+    chapterRef.current = chapter
+    onActiveChange(true)
+    void playChapter(chapter)
+    return true
+  }
+
   const start = () => {
     if (!selectedVoice || !contentRef.current) return
     const from = startMode === 'visible' ? firstVisibleSpeechElement(contentRef.current) : startMode === 'selected' ? startElement : null
@@ -334,17 +378,34 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
       setError('Прокрутите страницу к нужному тексту или выберите слово для начала чтения.')
       return
     }
-    const chunks = collectSpeechChunks(contentRef.current, CHUNK_LENGTH, from, FIRST_CHUNK_LENGTH)
-    if (!chunks.length) { setError('Выберите другое слово для начала чтения.'); return }
-    cancelPlayback(true)
-    setProgress(0)
-    const chapter = {
-      chunks, voice: selectedVoice.id, nextChunk: 0, completedLength: 0,
-      totalLength: chunks.reduce((sum, chunk) => sum + chunk.text.length, 0),
-    }
-    chapterRef.current = chapter
-    void playChapter(chapter)
+    if (!beginChapter(selectedVoice.id, from)) setError('В этом разделе нет текста для озвучивания.')
   }
+
+  // The reader commits the new DOM before narration starts; preserve the same audio
+  // player, buffer, voice and sleep timer across automatically advanced chapters.
+  useLayoutEffect(() => {
+    if (previousChapterRef.current === chapterIndex) return
+    previousChapterRef.current = chapterIndex
+    const transition = transitionRef.current
+    transitionRef.current = null
+    setStartMode('beginning')
+    setStartElement(null)
+    setStartExcerpt('')
+    setPicking(false)
+    if (transition?.index === chapterIndex && !stopIfTimerExpired()) {
+      if (!beginChapter(transition.voice)) {
+        if (hasNextChapter) {
+          transitionRef.current = { index: chapterIndex + 1, voice: transition.voice }
+          onAdvanceChapter()
+        } else {
+          stop()
+          onFinishBook()
+        }
+      }
+    } else {
+      stop()
+    }
+  }, [chapterIndex])
 
   const togglePause = () => {
     if (stopIfTimerExpired()) return
@@ -373,7 +434,7 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
     try {
       const controller = new AbortController()
       abortRef.current = controller
-      const phrase = /ru-RU/.test(selectedVoice.id) ? 'Здравствуйте. Так звучит выбранный голос в BookNest.' : 'Hello. This is the selected BookNest reading voice.'
+      const phrase = selectedVoice.id.startsWith('en_') ? 'The evening was quiet. Did you hear that? The train is here!' : 'За окном уже смеркалось. Ты слышишь, как тихо? А вот и наш поезд!'
       const blob = await api.ttsAudio(phrase, selectedVoice.id, 1, controller.signal)
       if (token !== runRef.current) return
       await playAudio(blob, token)
@@ -402,7 +463,7 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
   return (
     <aside className="speech-panel neural-speech-panel" role="dialog" aria-label="Диктор">
       <div className="speech-head">
-        <div><span className="eyebrow">Neural reader</span><h3>Живое озвучивание</h3></div>
+        <div><h3>Диктор</h3></div>
         <button className="icon-btn" onClick={onClose} aria-label="Закрыть"><X size={18} /></button>
       </div>
 
@@ -440,19 +501,19 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
       </div>
 
       <label className="speech-field voice-field">
-        <span>Neural-голос</span>
+        <span>Голос</span>
         <div className="voice-select-row">
           <select value={selectedVoice?.id || ''} onChange={(e) => setVoiceId(e.target.value)} disabled={!voices.length}>
-            {voices.map((voice) => <option key={voice.id} value={voice.id}>{voice.name} · {voice.description}</option>)}
+            {voices.map((voice) => <option key={voice.id} value={voice.id}>{voice.name}</option>)}
           </select>
           <button className="voice-preview" onClick={preview} disabled={!selectedVoice || status === 'loading'} title="Прослушать голос"><Volume2 size={16} /></button>
         </div>
-        {selectedVoice && <small className="voice-description">{selectedVoice.language} · {selectedVoice.gender === 'female' ? 'женский' : 'мужской'} · {selectedVoice.description}</small>}
+        {selectedVoice?.description && <small className="voice-description">{selectedVoice.description}</small>}
       </label>
 
       <label className="speech-field"><span>Скорость <b>{rate.toLocaleString('ru-RU', { maximumFractionDigits: 2 })}×</b></span><input aria-label="Скорость чтения" type="range" min="0.7" max="1.35" step="0.05" value={rate} onChange={(e) => setRate(Number(e.target.value))} /></label>
       <div className="speech-highlight-setting toggle-row">
-        <div><span id="speech-highlight-label">Подсветка слов</span><small>Выделять слова во время чтения</small></div>
+        <div><span id="speech-highlight-label">Подсветка слов</span><small>Приблизительно выделять слова во время чтения</small></div>
         <button type="button" className={`toggle ${highlightEnabled ? 'on' : ''}`} role="switch" aria-checked={highlightEnabled}
           aria-labelledby="speech-highlight-label" onClick={() => setHighlightEnabled(!highlightEnabled)}><i /></button>
       </div>
@@ -462,7 +523,7 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
         <button className="btn primary" onClick={status === 'idle' ? start : togglePause}
           disabled={status === 'loading' || (status === 'idle' && !selectedVoice)}>
           {status === 'speaking' ? <Pause size={17} /> : status === 'loading' ? <i className="spinner" aria-hidden="true" /> : <Play size={17} />}
-          {status === 'paused' ? 'Продолжить' : status === 'speaking' ? 'Пауза' : status === 'loading' ? 'Загрузка…' : startMode === 'beginning' ? 'Читать главу' : 'Читать отсюда'}
+          {status === 'paused' ? 'Продолжить' : status === 'speaking' ? 'Пауза' : status === 'loading' ? 'Загрузка…' : startMode === 'beginning' ? 'Читать книгу' : 'Читать отсюда'}
         </button>
         <button className="btn ghost speech-icon-action" onClick={stop} disabled={status === 'idle'} aria-label="Стоп" title="Стоп">
           <Square size={15} fill="currentColor" aria-hidden="true" />
@@ -488,7 +549,6 @@ export default function SpeechPanel({ open, title, contentRef, onClose, onOpen, 
           }}>{minutes ? `${minutes} мин` : 'Без таймера'}</button>
         ))}
       </div>
-      <p className="speech-note">Озвучивание создаётся neural-сервисом на сервере, поэтому для диктора нужен интернет.</p>
     </aside>
   )
 }

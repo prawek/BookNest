@@ -6,76 +6,58 @@ from unittest.mock import patch
 os.environ["DATABASE_URL"] = "sqlite://"
 
 from fastapi.testclient import TestClient
-
 from backend.app.main import app
-
-
-class FakeCommunicate:
-    messages = []
-    calls = []
-
-    def __init__(self, **kwargs):
-        self.calls.append(kwargs)
-
-    async def stream(self):
-        for message in self.messages:
-            yield message
+from backend.app import piper_speech
 
 
 class TtsTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
-        self.payload = {"text": "  Привет,\n мир!  ", "voice": "ru-RU-SvetlanaNeural", "rate": 1.2}
-        FakeCommunicate.calls = []
-        FakeCommunicate.messages = [
-            {"type": "audio", "data": b"first"},
-            {"type": "WordBoundary", "text": "Привет", "offset": 2_000_000, "duration": 3_000_000},
-            {"type": "audio", "data": b"second"},
-            {"type": "WordBoundary", "text": "мир", "offset": 6_000_000, "duration": 2_000_000},
+        self.payload = {"text": "  Привет,\n мир!  ", "voice": piper_speech.AUTO, "rate": 1.2}
+        self.boundaries = [
+            {"text": "Привет,", "start": 0.0, "duration": 0.6},
+            {"text": "мир!", "start": 0.6, "duration": 0.4},
         ]
-        self.patcher = patch("backend.app.main.edge_tts.Communicate", FakeCommunicate)
-        self.patcher.start()
+        self.patcher = patch("backend.app.piper_speech.synthesize", return_value=(b"RIFFfakeWAVE", self.boundaries))
+        self.synth = self.patcher.start()
         self.addCleanup(self.patcher.stop)
 
-    def test_narration_keeps_audio_and_converts_word_timestamps_to_seconds(self):
+    def test_narration_returns_wav_and_boundaries(self):
         response = self.client.post("/api/tts/narration", json=self.payload)
         self.assertEqual(response.status_code, 200)
         result = response.json()
-        self.assertEqual(base64.b64decode(result["audio"]), b"firstsecond")
-        self.assertEqual(result["boundaries"], [
-            {"text": "Привет", "start": 0.2, "duration": 0.3},
-            {"text": "мир", "start": 0.6, "duration": 0.2},
-        ])
-        self.assertEqual(FakeCommunicate.calls[0], {
-            "text": "Привет, мир!", "voice": self.payload["voice"], "rate": "+20%", "boundary": "WordBoundary",
-        })
+        self.assertEqual(base64.b64decode(result["audio"]), b"RIFFfakeWAVE")
+        self.assertEqual(result["boundaries"], self.boundaries)
+        self.assertEqual(result["mime_type"], "audio/wav")
         self.assertEqual(response.headers["cache-control"], "no-store")
+        self.synth.assert_called_once_with("Привет, мир!", piper_speech.AUTO, 1.2)
 
-    def test_audio_endpoint_still_returns_mp3(self):
+    def test_audio_endpoint_returns_wav(self):
         response = self.client.post("/api/tts/speech", json=self.payload)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.headers["content-type"], "audio/mpeg")
-        self.assertEqual(response.content, b"firstsecond")
+        self.assertEqual(response.headers["content-type"], "audio/wav")
+        self.assertEqual(response.content, b"RIFFfakeWAVE")
 
-    def test_audio_without_boundaries_can_still_be_played(self):
-        FakeCommunicate.messages = [{"type": "audio", "data": b"mp3"}]
-        response = self.client.post("/api/tts/narration", json=self.payload)
+    def test_voice_list_is_local_and_bilingual(self):
+        response = self.client.get("/api/tts/voices")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["boundaries"], [])
+        self.assertEqual({voice["id"] for voice in response.json()}, set(piper_speech.VOICE_IDS))
 
-    def test_empty_audio_is_a_service_error(self):
-        FakeCommunicate.messages = []
-        self.assertEqual(self.client.post("/api/tts/narration", json=self.payload).status_code, 502)
+    def test_missing_models_is_actionable(self):
+        self.synth.side_effect = piper_speech.VoiceNotReady("Установите голоса")
+        response = self.client.post("/api/tts/narration", json=self.payload)
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("Установите голоса", response.json()["detail"])
 
     def test_provider_failure_is_a_service_error(self):
-        with patch("backend.app.main.edge_tts.Communicate", side_effect=RuntimeError("unavailable")):
-            self.assertEqual(self.client.post("/api/tts/narration", json=self.payload).status_code, 502)
+        self.synth.side_effect = RuntimeError("unavailable")
+        self.assertEqual(self.client.post("/api/tts/narration", json=self.payload).status_code, 503)
 
     def test_unknown_voice_and_whitespace_are_rejected(self):
         for payload in [dict(self.payload, voice="unknown"), dict(self.payload, text=" \n ")]:
             with self.subTest(payload=payload):
                 self.assertEqual(self.client.post("/api/tts/narration", json=payload).status_code, 400)
-        self.assertEqual(FakeCommunicate.calls, [])
+        self.synth.assert_not_called()
 
     def test_text_and_speed_limits_are_validated(self):
         for payload in [dict(self.payload, text="x" * 3001), dict(self.payload, rate=2)]:

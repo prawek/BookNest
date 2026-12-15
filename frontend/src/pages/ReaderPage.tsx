@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import {
   ArrowLeft, Bookmark as BookmarkIcon, ChevronLeft, ChevronRight, Download, Expand, List,
@@ -10,7 +10,7 @@ import SpeechPanel from '../components/SpeechPanel'
 import SpeechText from '../components/SpeechText'
 import LoadingScreen from '../components/LoadingScreen'
 import { api } from '../lib/api'
-import type { Bookmark, BookDetail, ReaderSettings } from '../lib/types'
+import type { Bookmark, BookDetail, Chapter, ReaderSettings } from '../lib/types'
 import { estimateMinutes, formatDuration, progressPercent, splitParagraphs } from '../lib/text'
 import { useAppearance } from '../lib/theme'
 import { MAX_READER_FONT_SIZE, MIN_READER_FONT_SIZE } from '../lib/appearance'
@@ -18,12 +18,23 @@ import { currentFullscreenElement, enterFullscreen, leaveFullscreen } from '../l
 
 type SideTab = 'contents' | 'bookmarks' | 'search'
 
+const ChapterBody = memo(function ChapterBody({ chapter, align }: { chapter: Chapter; align: ReaderSettings['textAlign'] }) {
+  const paragraphs = useMemo(() => splitParagraphs(chapter.text), [chapter.text])
+  return <div data-speech-content="" className={`chapter-text align-${align} ${chapter.format === 'markdown' ? 'is-markdown' : 'is-plain'}`}>
+    {chapter.format === 'markdown' ? <MarkdownChapter source={chapter.text} /> : paragraphs.map((paragraph, i) => {
+      const isSubhead = paragraph.length < 90 && (paragraph === paragraph.toUpperCase() || /^(глава|часть|chapter|part)\b/i.test(paragraph))
+      return isSubhead ? <h2 key={i}><SpeechText text={paragraph} /></h2> : <p key={i}><SpeechText text={paragraph} /></p>
+    })}
+  </div>
+})
+
 export default function ReaderPage() {
   const { bookId } = useParams()
   const id = Number(bookId)
   const navigate = useNavigate()
   const scrollerRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLElement>(null)
+  const nextContentRef = useRef<HTMLDivElement>(null)
   const saveTimer = useRef<number | null>(null)
   const restored = useRef(false)
 
@@ -40,6 +51,7 @@ export default function ReaderPage() {
   const [error, setError] = useState('')
   const [savedPulse, setSavedPulse] = useState(false)
   const [speechOpen, setSpeechOpen] = useState(false)
+  const [speechActive, setSpeechActive] = useState(false)
   const [nativeFullscreen, setNativeFullscreen] = useState(() => Boolean(currentFullscreenElement()))
   const [expanded, setExpanded] = useState<'off' | 'focus' | 'panel'>('off')
   const [fullscreenBusy, setFullscreenBusy] = useState(false)
@@ -146,6 +158,7 @@ export default function ReaderPage() {
 
   const changeChapter = useCallback((next: number, targetPercent = 0) => {
     if (!book || next < 0 || next >= book.chapters.length) return
+    if (saveTimer.current) window.clearTimeout(saveTimer.current)
     api.saveProgress(book.id, next, targetPercent).catch(() => undefined)
     setChapterIndex(next)
     setScrollPercent(targetPercent)
@@ -185,7 +198,11 @@ export default function ReaderPage() {
   const overall = book ? progressPercent(chapterIndex, book.chapters.length, scrollPercent) : 0
   const chapter = book?.chapters[chapterIndex]
   const chapterMinutes = chapter ? estimateMinutes(chapter.text.length) : 0
-  const paragraphs = useMemo(() => splitParagraphs(chapter?.text ?? ''), [chapter])
+  const nextChapter = book?.chapters[chapterIndex + 1]
+  // Speculate only on a short opening: do not render thousands of invisible words.
+  // If truncated Markdown renders differently, playback simply synthesizes the
+  // correct, visible fragment instead of using the speculative cache entry.
+  const nextPreview = useMemo(() => nextChapter ? { ...nextChapter, text: nextChapter.text.slice(0, 6000) } : null, [nextChapter])
 
   const searchResults = useMemo(() => {
     if (!book || searchQuery.trim().length < 2) return []
@@ -294,16 +311,7 @@ export default function ReaderPage() {
             <div className="chapter-kicker">Раздел {chapterIndex + 1}</div>
             <h1 data-speech-content=""><SpeechText text={chapter.title} /></h1>
             <div className="chapter-meta"><span><Clock3 size={14} /> ~{formatDuration(chapterMinutes)}</span><span>{chapter.text.length.toLocaleString('ru-RU')} знаков</span></div>
-            <div data-speech-content="" className={`chapter-text align-${settings.textAlign} ${chapter.format === 'markdown' ? 'is-markdown' : 'is-plain'}`}>
-              {chapter.format === 'markdown' ? (
-                <MarkdownChapter source={chapter.text} />
-              ) : (
-                paragraphs.map((paragraph, i) => {
-                  const isSubhead = paragraph.length < 90 && (paragraph === paragraph.toUpperCase() || /^(глава|часть|chapter|part)\b/i.test(paragraph))
-                  return isSubhead ? <h2 key={i}><SpeechText text={paragraph} /></h2> : <p key={i}><SpeechText text={paragraph} /></p>
-                })
-              )}
-            </div>
+            <ChapterBody chapter={chapter} align={settings.textAlign} />
 
             <div className="chapter-end">
               <span>Конец раздела</span>
@@ -317,7 +325,15 @@ export default function ReaderPage() {
       </div>
 
       <ReaderSettingsPanel open={settingsOpen} settings={settings} onChange={applySettings} onClose={() => setSettingsOpen(false)} />
-      <SpeechPanel key={`${id}-${chapterIndex}`} open={speechOpen} title={chapter.title} contentRef={contentRef} onClose={() => setSpeechOpen(false)} onOpen={openSpeech} onPickStart={pickSpeechStart} />
+      {speechActive && nextPreview && <div hidden aria-hidden="true" ref={nextContentRef}>
+        <h1 data-speech-content=""><SpeechText text={nextPreview.title} /></h1>
+        <ChapterBody chapter={nextPreview} align={settings.textAlign} />
+      </div>}
+      <SpeechPanel key={id} open={speechOpen} title={chapter.title} contentRef={contentRef}
+        nextContentRef={nextContentRef} chapterIndex={chapterIndex} hasNextChapter={Boolean(nextChapter)}
+        onAdvanceChapter={() => changeChapter(chapterIndex + 1)} onActiveChange={setSpeechActive}
+        onFinishBook={() => { setScrollPercent(100); persistProgress(chapterIndex, 100) }}
+        onClose={() => setSpeechOpen(false)} onOpen={openSpeech} onPickStart={pickSpeechStart} />
 
       <nav className="reader-mobile-nav mobile-only">
         <button onClick={() => { setSideTab('contents'); setSideOpen(true) }}><List size={18} /><span>Главы</span></button>

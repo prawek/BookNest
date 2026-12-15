@@ -9,7 +9,9 @@ import re
 import socket
 
 import httpx
-import edge_tts
+from starlette.concurrency import run_in_threadpool
+
+from . import piper_speech
 from bs4 import BeautifulSoup
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
@@ -230,51 +232,29 @@ def _create_book_from_bytes(
     return book
 
 
-TTS_VOICES = [
-    {"id": "ru-RU-SvetlanaNeural", "name": "Светлана", "language": "Русский", "description": "Мягкий, спокойный женский", "gender": "female"},
-    {"id": "ru-RU-DmitryNeural", "name": "Дмитрий", "language": "Русский", "description": "Спокойный, низкий мужской", "gender": "male"},
-    {"id": "en-US-EmmaMultilingualNeural", "name": "Emma", "language": "Мультиязычный", "description": "Живой и естественный женский", "gender": "female"},
-    {"id": "en-US-AvaMultilingualNeural", "name": "Ava", "language": "Мультиязычный", "description": "Выразительный женский", "gender": "female"},
-    {"id": "en-US-AndrewMultilingualNeural", "name": "Andrew", "language": "Мультиязычный", "description": "Естественный мужской", "gender": "male"},
-    {"id": "en-US-BrianMultilingualNeural", "name": "Brian", "language": "Мультиязычный", "description": "Тёплый мужской", "gender": "male"},
-]
-TTS_VOICE_IDS = {voice["id"] for voice in TTS_VOICES}
+@app.on_event("startup")
+async def warm_local_voices():
+    await run_in_threadpool(piper_speech.prewarm)
 
 
 @app.get("/api/tts/voices", response_model=list[TtsVoiceOut])
 def tts_voices():
-    return TTS_VOICES
+    return piper_speech.silero_ru.VOICES + piper_speech.VOICES
 
 
 async def synthesize_speech(payload: TtsSpeechIn) -> tuple[bytes, list[TtsWordBoundaryOut]]:
-    if payload.voice not in TTS_VOICE_IDS:
+    if payload.voice not in piper_speech.VOICE_IDS:
         raise HTTPException(status_code=400, detail="Неизвестный голос")
     text = re.sub(r"\s+", " ", payload.text).strip()
     if not text:
         raise HTTPException(status_code=400, detail="Нет текста для озвучивания")
-
-    percent = round((payload.rate - 1.0) * 100)
-    rate = f"{percent:+d}%"
     try:
-        communicate = edge_tts.Communicate(text=text, voice=payload.voice, rate=rate, boundary="WordBoundary")
-        audio = bytearray()
-        boundaries = []
-        async for message in communicate.stream():
-            if message["type"] == "audio":
-                audio.extend(message["data"])
-            elif message["type"] == "WordBoundary":
-                # Edge reports offsets and durations in 100-nanosecond ticks.
-                boundaries.append(TtsWordBoundaryOut(
-                    start=message["offset"] / 10_000_000,
-                    duration=message["duration"] / 10_000_000,
-                    text=message["text"],
-                ))
-        if not audio:
-            raise RuntimeError("TTS returned empty audio")
+        audio, boundaries = await run_in_threadpool(piper_speech.synthesize, text, payload.voice, payload.rate)
+        return audio, [TtsWordBoundaryOut(**word) for word in boundaries]
+    except piper_speech.VoiceNotReady as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail="Сервис neural-озвучки временно недоступен") from exc
-
-    return bytes(audio), boundaries
+        raise HTTPException(status_code=503, detail="Не удалось создать озвучку. Проверьте установку выбранной модели.") from exc
 
 
 @app.post("/api/tts/speech")
@@ -282,7 +262,7 @@ async def tts_speech(payload: TtsSpeechIn):
     audio, _ = await synthesize_speech(payload)
     return Response(
         content=audio,
-        media_type="audio/mpeg",
+        media_type="audio/wav",
         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
 
@@ -291,7 +271,7 @@ async def tts_speech(payload: TtsSpeechIn):
 async def tts_narration(payload: TtsSpeechIn):
     audio, boundaries = await synthesize_speech(payload)
     return Response(
-        content=TtsNarrationOut(audio=base64.b64encode(audio).decode("ascii"), boundaries=boundaries).model_dump_json(),
+        content=TtsNarrationOut(audio=base64.b64encode(audio).decode("ascii"), boundaries=boundaries, mime_type="audio/wav").model_dump_json(),
         media_type="application/json",
         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )

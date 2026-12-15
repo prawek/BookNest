@@ -90,4 +90,5 @@ class TtsWordBoundaryOut(BaseModel):
 
 class TtsNarrationOut(BaseModel):
     audio: str
+    mime_type: str = "audio/wav"
     boundaries: list[TtsWordBoundaryOut]

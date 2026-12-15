@@ -22,7 +22,7 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 async function ttsNarration(text: string, voice: string, rate: number, signal: AbortSignal): Promise<TtsNarration> {
   for (let attempt = 0; ; attempt += 1) {
     signal.throwIfAborted()
-    const deadline = AbortSignal.timeout(20_000)
+    const deadline = AbortSignal.timeout(90_000)
     try {
       return await request<TtsNarration>('/api/tts/narration', {
         method: 'POST',
@@ -35,8 +35,8 @@ async function ttsNarration(text: string, voice: string, rate: number, signal: A
       const transient = deadline.aborted || error instanceof TypeError ||
         (error instanceof HttpError && (error.status === 429 || error.status >= 500))
       if (!transient || attempt === 1) {
-        if (deadline.aborted) throw new Error('Сервис озвучки не ответил вовремя')
-        if (error instanceof TypeError) throw new Error('Нет связи с сервисом озвучки')
+        if (deadline.aborted) throw new Error('Локальная озвучка не завершилась вовремя')
+        if (error instanceof TypeError) throw new Error('Нет связи с сервером BookNest')
         throw error
       }
       await new Promise((resolve) => setTimeout(resolve, 500))
