@@ -4,6 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import zipfile
 from urllib.request import urlopen
@@ -20,37 +21,78 @@ def model_path(profile):
         raise ValueError('Unknown voice')
     return ROOT / ('v5_6_ru.jit' if profile in SPEAKERS else 'v3_en.jit')
 
+PACKAGES = {
+    'kseniya': ('v5_6_ru.pt','04cc9b1d08ce38bcaa9d02c488d80d3e6806d17f7eaa7c95982f36a3cbf50b2e'),
+    'lj': ('v3_en.pt','02b71034d9f13bc4001195017bac9db1c6bb6115e03fea52983e8abcff13b665'),
+}
+
+def ready(profile):
+    path = model_path(profile)
+    if not zipfile.is_zipfile(path):
+        return False
+    if profile in SPEAKERS:
+        if not zipfile.is_zipfile(str(path)+'.acc'):
+            return False
+        try:
+            values = json.loads((ROOT/'exc.json').read_text(encoding='utf8'))
+            return isinstance(values,dict) and bool(values)
+        except (OSError,ValueError):
+            return False
+    return True
+
+def verified(path,digest):
+    if not path.is_file():
+        return False
+    with path.open('rb') as src:
+        return hashlib.file_digest(src,'sha256').hexdigest()==digest
+
+def convert(profile):
+    # PackageImporter can retain file handles until interpreter shutdown.
+    name,digest = PACKAGES[profile]
+    tmp = ROOT / (name+'.part')
+    if not verified(tmp,digest):
+        raise ValueError('Unexpected model checksum: '+name)
+    import torch
+    path = model_path(profile)
+    package = torch.package.PackageImporter(str(tmp)).load_pickle('tts_models','model')
+    if profile in SPEAKERS:
+        package = package.packages[0]
+        if package.symbols != ABC:
+            raise ValueError('Unexpected alphabet')
+        accent = package.accentor.accentor
+        acc = Path(str(path)+'.acc.new')
+        torch.jit.save(accent.model,str(acc))
+        acc.replace(str(path)+'.acc')
+        exc = ROOT/'exc.json.new'
+        exc.write_text(json.dumps(accent.exceptions,ensure_ascii=False),encoding='utf8')
+        exc.replace(ROOT/'exc.json')
+    else:
+        package.unpack_q_model()
+    output = Path(str(path)+'.new')
+    torch.jit.save(package.models[0] if profile in SPEAKERS else package.model,str(output))
+    output.replace(path)
+
 def install():
     ROOT.mkdir(parents=True,exist_ok=True)
-    for profile, name, digest in [
-        ('kseniya','v5_6_ru.pt','04cc9b1d08ce38bcaa9d02c488d80d3e6806d17f7eaa7c95982f36a3cbf50b2e'),
-        ('lj','v3_en.pt','02b71034d9f13bc4001195017bac9db1c6bb6115e03fea52983e8abcff13b665')]:
-        path = model_path(profile)
-        if zipfile.is_zipfile(path):
-            continue
+    for profile,(name,digest) in PACKAGES.items():
         tmp = ROOT / (name+'.part')
+        if not ready(profile):
+            if not verified(tmp,digest):
+                print('Downloading',name,flush=True)
+                url = f'https://models.silero.ai/models/tts/{LANGS[profile]}/{name}'
+                with urlopen(url,timeout=180) as src, tmp.open('wb') as out:
+                    shutil.copyfileobj(src,out)
+            print('Converting',name,flush=True)
+            subprocess.run([sys.executable,'-m','backend.app.silero','convert',profile],
+                           check=True,env={**os.environ,'BOOKNEST_VOICE_DIR':str(ROOT.resolve())})
+            if not ready(profile):
+                raise RuntimeError('Incomplete voice: '+name)
+        print('Ready',name,flush=True)
+        # Only clean up after successful export and worker exit, even on retry.
         try:
-            print('Downloading',name,flush=True)
-            with urlopen(f'https://models.silero.ai/models/tts/{LANGS[profile]}/{name}',timeout=180) as src, tmp.open('wb') as out:
-                shutil.copyfileobj(src,out)
-            with tmp.open('rb') as src:
-                if hashlib.file_digest(src,'sha256').hexdigest()!=digest:
-                    raise ValueError('Unexpected model checksum: '+name)
-            import torch
-            package = torch.package.PackageImporter(str(tmp)).load_pickle('tts_models','model')
-            if profile in SPEAKERS:
-                package = package.packages[0]
-                assert package.symbols == ABC
-                accent = package.accentor.accentor
-                torch.jit.save(accent.model,str(path)+'.acc')
-                (ROOT/'exc.json').write_text(json.dumps(accent.exceptions,ensure_ascii=False),encoding='utf8')
-            else:
-                package.unpack_q_model()
-            torch.jit.save(package.models[0] if profile in SPEAKERS else package.model,str(path)+'.new')
-            Path(str(path)+'.new').replace(path)
-            del package
-        finally:
             tmp.unlink(missing_ok=True)
+        except OSError as error:
+            print(f'Warning: temporary file retained: {error}',file=sys.stderr)
 
 @lru_cache(maxsize=1)
 def exceptions():
@@ -175,5 +217,7 @@ def python_worker(profile):
 if __name__ == '__main__':
     if sys.argv[1]=='install':
         install()
+    elif sys.argv[1]=='convert':
+        convert(sys.argv[2])
     else:
         python_worker(sys.argv[1])

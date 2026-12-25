@@ -257,11 +257,11 @@ export default function ReaderPage() {
         </div>
         <div className="reader-top-center"><span>{Math.round(overall)}%</span><i />{savedPulse ? <span className="save-state"><Check size={12} /> сохранено</span> : <span>глава {chapterIndex + 1} из {book.chapters.length}</span>}</div>
         <div className="reader-actions">
+          <a className="icon-btn" href={api.bookPdfUrl(book.id)} download aria-label="Скачать книгу в PDF" title="Скачать книгу в PDF"><Download size={18} /></a>
           <button className={`icon-btn ${speechOpen ? 'active' : ''}`} onClick={() => { setSpeechOpen(!speechOpen); setSettingsOpen(false) }} title="Озвучить текст"><Volume2 size={18} /></button>
           <button className="icon-btn" onClick={addBookmark} title="Добавить закладку"><BookmarkIcon size={18} /></button>
           <button className="icon-btn fullscreen-toggle" onClick={toggleFullscreen} disabled={fullscreenBusy} aria-pressed={isFullscreen} aria-label={isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'} title={isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'}>{isFullscreen ? <Shrink size={18} /> : <Expand size={18} />}</button>
           <button className={`icon-btn ${settingsOpen ? 'active' : ''}`} onClick={() => setSettingsOpen(!settingsOpen)} aria-expanded={settingsOpen} aria-controls="appearance-settings" title="Настройки"><Settings2 size={18} /></button>
-          <a className="icon-btn" href={api.bookPdfUrl(book.id)} download aria-label="Скачать книгу в PDF" title="Скачать книгу в PDF"><Download size={18} /></a>
         </div>
       </header>
 
