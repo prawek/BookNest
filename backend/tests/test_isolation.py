@@ -7,9 +7,9 @@ from backend.app import main, tts_routes as t
 class Isolation(unittest.TestCase):
     def setUp(self):
         self.client=TestClient(main.app)
-        self.payload=dict(text='Книга',voice='anna',rate=1)
+        self.payload=dict(text='Книга',voice='kseniya',rate=1)
     def test_child_failure_then_recovery(self):
-        with patch('subprocess.run',side_effect=subprocess.CalledProcessError(-9,'RHVoice-test')):
+        with patch('subprocess.Popen',side_effect=t.speech_engine.VoiceNotReady('stopped')):
             self.assertEqual(self.client.post('/api/tts/narration',json=self.payload).status_code,409)
         self.assertEqual(self.client.get('/api/health').status_code,200)
         with patch.object(t.speech_engine,'render_pcm',return_value=bytes(3200)):

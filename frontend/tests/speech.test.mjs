@@ -197,7 +197,7 @@ test('a short opening chunk preserves all text and selected word offsets', () =>
 test('local WAV narration preserves audio MIME type rather than treating it as MP3', async () => {
   const local = { ...narration('wave'), mime_type: 'audio/wav' }
   const buffer = new NarrationBuffer(async () => local)
-  const audio = await buffer.load('wave', 'anna')
+  const audio = await buffer.load('wave', 'kseniya')
   assert.equal(audio.blob.type, 'audio/wav')
   assert.equal(await audio.blob.text(), 'wave')
 })
@@ -205,14 +205,14 @@ test('local WAV narration preserves audio MIME type rather than treating it as M
 test('warm next-chapter audio is reused after navigation, without a second synthesis', async () => {
   const calls = []
   const buffer = new NarrationBuffer(async (text) => { calls.push(text); return narration(text) })
-  const load = (chunk) => buffer.load(chunk.text, 'anna')
+  const load = (chunk) => buffer.load(chunk.text, 'kseniya')
   const signal = new AbortController().signal
   const pages = [['page 1 fragment 1', 'page 1 fragment 2'], ['page 2 fragment 1', 'page 2 fragment 2']]
   const visited = []
   for (const [pageIndex, page] of pages.entries()) {
     const chunks = page.map((text) => ({ text, words: [] }))
     for await (const { chunk } of bufferedSpeech(chunks, load, signal)) {
-      if (pageIndex === 0) await buffer.load(pages[1][0], 'anna')
+      if (pageIndex === 0) await buffer.load(pages[1][0], 'kseniya')
       visited.push(chunk.text)
     }
   }

@@ -21,8 +21,8 @@ const START_OPTIONS: Record<StartMode, string> = {
   selected: 'С выбранного слова',
 }
 const SLEEP_OPTIONS = [0, 5, 10, 15, 30, 45, 60]
-const FIRST_CHUNK_LENGTH = 110
-const CHUNK_LENGTH = 220
+const FIRST_CHUNK_LENGTH = 74
+const CHUNK_LENGTH = 170
 
 export default function SpeechPanel({ open, title, contentRef, nextContentRef, chapterIndex, hasNextChapter, onAdvanceChapter, onActiveChange, onFinishBook, onClose, onOpen, onPickStart }: {
   open: boolean
@@ -39,7 +39,7 @@ export default function SpeechPanel({ open, title, contentRef, nextContentRef, c
   onPickStart: () => void
 }) {
   const [voices, setVoices] = useState<TtsVoice[]>([])
-  const [voiceId, setVoiceId] = useState(() => localStorage.getItem('booknest-voice-v2') || 'anna')
+  const [voiceId, setVoiceId] = useState(() => localStorage.getItem('booknest-voice-v2') || 'xenia')
   const [rate, setRate] = useState(() => {
     const saved = Number(localStorage.getItem('booknest-tts-rate') || '1')
     return Number.isFinite(saved) ? Math.max(0.7, Math.min(1.35, saved)) : 1

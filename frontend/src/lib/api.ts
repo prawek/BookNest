@@ -32,13 +32,13 @@ async function voiceRequest<T>(path: string, text: string, voice: string, rate: 
       })
       if (!result.ok) {
         const payload = await result.json().catch(() => null)
-        const fallback = result.status === 429 ? 'Диктор занят. Повторите позже.' : 'Диктор недоступен. Проверьте запуск RHVoice.'
+        const fallback = result.status === 429 ? 'Диктор занят. Повторите позже.' : 'Диктор недоступен. Проверьте запуск Silero.'
         throw new HttpError(payload?.detail || fallback, result.status)
       }
       return (path.endsWith('/speech') ? await result.blob() : await result.json()) as T
     } catch (error) {
       signal.throwIfAborted()
-      if (deadline.aborted) throw new Error('Время ожидания RHVoice истекло. Повторите позже.')
+      if (deadline.aborted) throw new Error('Время ожидания Silero истекло. Повторите позже.')
       if (error instanceof TypeError) throw new Error('Нет связи с сервером BookNest.')
       throw error
     }

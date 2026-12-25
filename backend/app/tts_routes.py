@@ -34,7 +34,7 @@ async def synthesize_speech(payload: TtsSpeechIn) -> tuple[bytes, list[TtsWordBo
     except speech_engine.VoiceNotReady as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
-        logging.getLogger(__name__).exception("RHVoice synthesis failed")
+        logging.getLogger(__name__).exception("Silero synthesis failed")
         raise HTTPException(status_code=503, detail="Не удалось создать озвучку. Проверьте установку выбранной модели.") from exc
     finally:
         slots.release()
