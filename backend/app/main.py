@@ -11,7 +11,7 @@ import socket
 import httpx
 from starlette.concurrency import run_in_threadpool
 
-from . import piper_speech
+from . import speech_engine
 from bs4 import BeautifulSoup
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
@@ -232,26 +232,21 @@ def _create_book_from_bytes(
     return book
 
 
-@app.on_event("startup")
-async def warm_local_voices():
-    await run_in_threadpool(piper_speech.prewarm)
-
-
 @app.get("/api/tts/voices", response_model=list[TtsVoiceOut])
 def tts_voices():
-    return piper_speech.silero_ru.VOICES + piper_speech.VOICES
+    return speech_engine.VOICES
 
 
 async def synthesize_speech(payload: TtsSpeechIn) -> tuple[bytes, list[TtsWordBoundaryOut]]:
-    if payload.voice not in piper_speech.VOICE_IDS:
+    if payload.voice not in speech_engine.VOICE_IDS:
         raise HTTPException(status_code=400, detail="Неизвестный голос")
     text = re.sub(r"\s+", " ", payload.text).strip()
     if not text:
         raise HTTPException(status_code=400, detail="Нет текста для озвучивания")
     try:
-        audio, boundaries = await run_in_threadpool(piper_speech.synthesize, text, payload.voice, payload.rate)
+        audio, boundaries = await run_in_threadpool(speech_engine.synthesize, text, payload.voice, payload.rate)
         return audio, [TtsWordBoundaryOut(**word) for word in boundaries]
-    except piper_speech.VoiceNotReady as exc:
+    except speech_engine.VoiceNotReady as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Не удалось создать озвучку. Проверьте установку выбранной модели.") from exc

@@ -7,18 +7,18 @@ os.environ["DATABASE_URL"] = "sqlite://"
 
 from fastapi.testclient import TestClient
 from backend.app.main import app
-from backend.app import piper_speech
+from backend.app import speech_engine
 
 
 class TtsTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
-        self.payload = {"text": "  Привет,\n мир!  ", "voice": piper_speech.AUTO, "rate": 1.2}
+        self.payload = {"text": "  Привет,\n мир!  ", "voice": speech_engine.AUTO, "rate": 1.2}
         self.boundaries = [
             {"text": "Привет,", "start": 0.0, "duration": 0.6},
             {"text": "мир!", "start": 0.6, "duration": 0.4},
         ]
-        self.patcher = patch("backend.app.piper_speech.synthesize", return_value=(b"RIFFfakeWAVE", self.boundaries))
+        self.patcher = patch("backend.app.speech_engine.synthesize", return_value=(b"RIFFfakeWAVE", self.boundaries))
         self.synth = self.patcher.start()
         self.addCleanup(self.patcher.stop)
 
@@ -30,7 +30,7 @@ class TtsTests(unittest.TestCase):
         self.assertEqual(result["boundaries"], self.boundaries)
         self.assertEqual(result["mime_type"], "audio/wav")
         self.assertEqual(response.headers["cache-control"], "no-store")
-        self.synth.assert_called_once_with("Привет, мир!", piper_speech.AUTO, 1.2)
+        self.synth.assert_called_once_with("Привет, мир!", speech_engine.AUTO, 1.2)
 
     def test_audio_endpoint_returns_wav(self):
         response = self.client.post("/api/tts/speech", json=self.payload)
@@ -41,10 +41,10 @@ class TtsTests(unittest.TestCase):
     def test_voice_list_is_local_and_bilingual(self):
         response = self.client.get("/api/tts/voices")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual({voice["id"] for voice in response.json()}, set(piper_speech.VOICE_IDS))
+        self.assertEqual({voice["id"] for voice in response.json()}, set(speech_engine.VOICE_IDS))
 
     def test_missing_models_is_actionable(self):
-        self.synth.side_effect = piper_speech.VoiceNotReady("Установите голоса")
+        self.synth.side_effect = speech_engine.VoiceNotReady("Установите голоса")
         response = self.client.post("/api/tts/narration", json=self.payload)
         self.assertEqual(response.status_code, 409)
         self.assertIn("Установите голоса", response.json()["detail"])

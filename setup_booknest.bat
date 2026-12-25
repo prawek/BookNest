@@ -6,8 +6,6 @@ if not exist ".venv\Scripts\python.exe" (
 )
 ".venv\Scripts\python.exe" -m pip install -r backend/requirements.txt
 if errorlevel 1 exit /b 1
-".venv\Scripts\python.exe" -m backend.app.piper_speech --download
-if errorlevel 1 exit /b 1
 ".venv\Scripts\python.exe" -m backend.app.silero_ru
 if errorlevel 1 exit /b 1
 pushd frontend
