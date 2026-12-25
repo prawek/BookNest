@@ -1,19 +1,17 @@
 import io, wave, unittest
 from unittest.mock import patch
-from backend.app import speech_engine, silero_ru as silero
+from backend.app import speech_engine as engine
 
-class SileroTests(unittest.TestCase):
-    def test_silero_mixed(self):
-        with patch.object(silero,'pcm',return_value=b'\0'*48000) as ru, patch.object(silero,'english_pcm',return_value=b'\0'*24000) as en:
-            data, marks = speech_engine.synthesize("Как дела? All good!", "silero56-xenia")
-        ru.assert_called_once_with("Как дела?", "xenia", 1.0)
-        en.assert_called_once_with("All good!", 1.0)
+class VoiceTests(unittest.TestCase):
+    def test_mixed(self):
+        with patch.object(engine,'render_pcm',return_value=bytes(32000)) as render:
+            data, marks = engine.synthesize("Как дела? All good!", "aleksandr")
+        self.assertEqual([x.args[1] for x in render.call_args_list], ['aleksandr','alan'])
         with wave.open(io.BytesIO(data)) as wav:
-            self.assertEqual((wav.getframerate(),wav.getnframes()),(24000,36000))
+            self.assertEqual((wav.getframerate(),wav.getnframes()),(16000,32000))
         self.assertAlmostEqual(marks[2]["start"],1)
-        self.assertEqual(len(silero.IDS),5)
-
-    def test_long_sentence(self):
-        parts = list(silero.parts("слово " * 200))
-        self.assertTrue(all(len(part)<=400 for part in parts))
-        self.assertEqual(sum(part.count("слово") for part in parts),200)
+    def test_grouping(self):
+        self.assertEqual(engine.groups('Hello. Nice! Привет.', 'en_clb'),[['clb','Hello. Nice!'],['anna','Привет.']])
+    def test_no_unknown_profiles(self):
+        with self.assertRaises(engine.VoiceNotReady):
+            engine.synthesize('Hello','unknown')

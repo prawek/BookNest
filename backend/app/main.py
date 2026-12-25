@@ -3,15 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote, unquote, urljoin, urlparse
-import base64
 import ipaddress
 import re
 import socket
 
 import httpx
-from starlette.concurrency import run_in_threadpool
 
-from . import speech_engine
 from bs4 import BeautifulSoup
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
@@ -232,44 +229,8 @@ def _create_book_from_bytes(
     return book
 
 
-@app.get("/api/tts/voices", response_model=list[TtsVoiceOut])
-def tts_voices():
-    return speech_engine.VOICES
-
-
-async def synthesize_speech(payload: TtsSpeechIn) -> tuple[bytes, list[TtsWordBoundaryOut]]:
-    if payload.voice not in speech_engine.VOICE_IDS:
-        raise HTTPException(status_code=400, detail="Неизвестный голос")
-    text = re.sub(r"\s+", " ", payload.text).strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="Нет текста для озвучивания")
-    try:
-        audio, boundaries = await run_in_threadpool(speech_engine.synthesize, text, payload.voice, payload.rate)
-        return audio, [TtsWordBoundaryOut(**word) for word in boundaries]
-    except speech_engine.VoiceNotReady as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail="Не удалось создать озвучку. Проверьте установку выбранной модели.") from exc
-
-
-@app.post("/api/tts/speech")
-async def tts_speech(payload: TtsSpeechIn):
-    audio, _ = await synthesize_speech(payload)
-    return Response(
-        content=audio,
-        media_type="audio/wav",
-        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-    )
-
-
-@app.post("/api/tts/narration", response_model=TtsNarrationOut)
-async def tts_narration(payload: TtsSpeechIn):
-    audio, boundaries = await synthesize_speech(payload)
-    return Response(
-        content=TtsNarrationOut(audio=base64.b64encode(audio).decode("ascii"), boundaries=boundaries, mime_type="audio/wav").model_dump_json(),
-        media_type="application/json",
-        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-    )
+from .tts_routes import router as speech_router
+app.include_router(speech_router)
 
 
 @app.api_route("/api/health", methods=["GET", "HEAD"])

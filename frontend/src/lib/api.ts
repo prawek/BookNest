@@ -19,29 +19,36 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return response.json() as Promise<T>
 }
 
-async function ttsNarration(text: string, voice: string, rate: number, signal: AbortSignal): Promise<TtsNarration> {
-  for (let attempt = 0; ; attempt += 1) {
+let tail = Promise.resolve()
+
+async function voiceRequest<T>(path: string, text: string, voice: string, rate: number, signal: AbortSignal): Promise<T> {
+  const operation = tail.then(async () => {
     signal.throwIfAborted()
-    const deadline = AbortSignal.timeout(90_000)
+    const deadline = AbortSignal.timeout(120000)
     try {
-      return await request<TtsNarration>('/api/tts/narration', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voice, rate }),
-        signal: AbortSignal.any([signal, deadline]),
+      const result = await fetch(path, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, voice, rate }), signal: AbortSignal.any([signal, deadline]),
       })
+      if (!result.ok) {
+        const payload = await result.json().catch(() => null)
+        const fallback = result.status === 429 ? 'Диктор занят. Повторите позже.' : 'Диктор недоступен. Проверьте запуск RHVoice.'
+        throw new HttpError(payload?.detail || fallback, result.status)
+      }
+      return (path.endsWith('/speech') ? await result.blob() : await result.json()) as T
     } catch (error) {
       signal.throwIfAborted()
-      const transient = deadline.aborted || error instanceof TypeError ||
-        (error instanceof HttpError && (error.status === 429 || error.status >= 500))
-      if (!transient || attempt === 1) {
-        if (deadline.aborted) throw new Error('Локальная озвучка не завершилась вовремя')
-        if (error instanceof TypeError) throw new Error('Нет связи с сервером BookNest')
-        throw error
-      }
-      await new Promise((resolve) => setTimeout(resolve, 500))
+      if (deadline.aborted) throw new Error('Время ожидания RHVoice истекло. Повторите позже.')
+      if (error instanceof TypeError) throw new Error('Нет связи с сервером BookNest.')
+      throw error
     }
-  }
+  })
+  tail = operation.then(() => undefined, () => undefined)
+  return operation
+}
+
+function ttsNarration(text: string, voice: string, rate: number, signal: AbortSignal) {
+  return voiceRequest<TtsNarration>('/api/tts/narration', text, voice, rate, signal)
 }
 
 export const api = {
@@ -88,17 +95,6 @@ export const api = {
     }),
   ttsVoices: () => request<TtsVoice[]>('/api/tts/voices'),
   ttsNarration,
-  ttsAudio: async (text: string, voice: string, rate: number, signal?: AbortSignal) => {
-    const response = await fetch('/api/tts/speech', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, voice, rate }),
-      signal
-    })
-    if (!response.ok) {
-      const payload = await response.json().catch(() => null)
-      throw new Error(payload?.detail || `Ошибка ${response.status}`)
-    }
-    return response.blob()
-  }
+  ttsAudio: (text: string, voice: string, rate: number, signal: AbortSignal) =>
+    voiceRequest<Blob>('/api/tts/speech', text, voice, rate, signal)
 }

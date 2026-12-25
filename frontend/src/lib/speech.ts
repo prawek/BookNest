@@ -125,7 +125,7 @@ export function narrationBlob(base64: string, mimeType = 'audio/mpeg'): Blob {
 
 export type BufferedNarration = { blob: Blob; boundaries: TtsWordBoundary[] }
 
-export const SPEECH_LOOKAHEAD = 3
+export const SPEECH_LOOKAHEAD = 1
 
 export async function* bufferedSpeech<T>(
   chunks: SpeechChunk[], load: (chunk: SpeechChunk) => Promise<T>, signal: AbortSignal,
@@ -144,10 +144,7 @@ export async function* bufferedSpeech<T>(
   for (const [index, chunk] of chunks.entries()) {
     signal.throwIfAborted()
     const request = pending.get(index)!
-    const narration = await (index === 0 ? request : request.catch(() => {
-      signal.throwIfAborted()
-      return load(chunk)
-    }))
+    const narration = await request
     signal.throwIfAborted()
     pending.delete(index)
     if (index === 0) {

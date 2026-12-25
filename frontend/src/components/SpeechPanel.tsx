@@ -21,8 +21,8 @@ const START_OPTIONS: Record<StartMode, string> = {
   selected: 'С выбранного слова',
 }
 const SLEEP_OPTIONS = [0, 5, 10, 15, 30, 45, 60]
-const FIRST_CHUNK_LENGTH = 160
-const CHUNK_LENGTH = 540
+const FIRST_CHUNK_LENGTH = 110
+const CHUNK_LENGTH = 220
 
 export default function SpeechPanel({ open, title, contentRef, nextContentRef, chapterIndex, hasNextChapter, onAdvanceChapter, onActiveChange, onFinishBook, onClose, onOpen, onPickStart }: {
   open: boolean
@@ -39,7 +39,7 @@ export default function SpeechPanel({ open, title, contentRef, nextContentRef, c
   onPickStart: () => void
 }) {
   const [voices, setVoices] = useState<TtsVoice[]>([])
-  const [voiceId, setVoiceId] = useState(() => localStorage.getItem('booknest-voice-v2') || 'silero56-xenia')
+  const [voiceId, setVoiceId] = useState(() => localStorage.getItem('booknest-voice-v2') || 'anna')
   const [rate, setRate] = useState(() => {
     const saved = Number(localStorage.getItem('booknest-tts-rate') || '1')
     return Number.isFinite(saved) ? Math.max(0.7, Math.min(1.35, saved)) : 1
@@ -318,7 +318,7 @@ export default function SpeechPanel({ open, title, contentRef, nextContentRef, c
       for await (const { chunk, narration } of bufferedSpeech(chapter.chunks.slice(chapter.nextChunk), load, controller.signal)) {
         if (token !== runRef.current) return
         // Prepare the opening of the next chapter while the last two fragments play.
-        if (chapter.nextChunk >= chapter.chunks.length - 2 && nextContentRef.current && hasNextChapter) {
+        if (chapter.nextChunk === chapter.chunks.length - 1 && nextContentRef.current && hasNextChapter) {
           const next = collectSpeechChunks(nextContentRef.current, CHUNK_LENGTH, null, FIRST_CHUNK_LENGTH, 1)[0]
           if (next) void bufferRef.current!.load(next.text, chapter.voice).catch(() => undefined)
         }

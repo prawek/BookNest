@@ -75,41 +75,34 @@ test('playback starts as soon as the first fragment is ready and prefetches in c
   assert.deepEqual([...requests.keys()], ['one'])
   requests.get('one')('audio 1')
   assert.deepEqual((await opening).value, { chunk: chunks[0], narration: 'audio 1' })
-  assert.deepEqual([...requests.keys()], ['one', 'two', 'three', 'four'])
-  requests.get('four')('audio 4')
-  requests.get('three')('audio 3')
-  requests.get('two')('audio 2')
-  assert.equal((await queue.next()).value.narration, 'audio 2')
-  requests.get('five')('audio 5')
-  for (const index of [2, 3, 4]) assert.equal((await queue.next()).value.chunk, chunks[index])
+  assert.deepEqual([...requests.keys()], ['one', 'two'])
+  for (const [i, chunk] of chunks.entries()) {
+    if (!i) continue
+    requests.get(chunk.text)('audio ' + i)
+    assert.equal((await queue.next()).value.chunk, chunk)
+  }
   assert.equal((await queue.next()).done, true)
 })
 
-test('a failed lookahead is requested again at its turn without dropping text', async () => {
-  const chunks = ['one', 'two', 'three'].map((text) => ({ text, words: [] }))
+test('failed lookahead pauses without retry or skipping', async () => {
   const calls = []
-  const queue = bufferedSpeech(chunks, async ({ text }) => {
+  const queue = bufferedSpeech(['one','two','three'].map(text => ({text,words:[]})), async ({text}) => {
     calls.push(text)
-    if (text === 'two' && calls.filter((value) => value === text).length === 1) throw new Error('offline')
+    if (text === 'two') throw new Error('offline')
     return text
   }, new AbortController().signal)
-  const spoken = []
-  for await (const { narration: audio } of queue) spoken.push(audio)
-  assert.deepEqual(calls, ['one', 'two', 'three', 'two'])
-  assert.deepEqual(spoken, ['one', 'two', 'three'])
+  assert.equal((await queue.next()).value.narration, 'one')
+  await assert.rejects(queue.next(), /offline/)
+  assert.deepEqual(calls, ['one','two'])
 })
 
-test('a temporary synthesis error is retried and an invalid request fails immediately', async (context) => {
-  const signal = new AbortController().signal
-  const fetch = context.mock.method(globalThis, 'fetch')
-  fetch.mock.mockImplementationOnce(async () => Response.json({ detail: 'unavailable' }, { status: 502 }), 0)
-  fetch.mock.mockImplementationOnce(async () => Response.json(narration('hello')), 1)
-  assert.deepEqual(await api.ttsNarration('hello', 'voice', 1, signal), narration('hello'))
-  assert.equal(fetch.mock.callCount(), 2)
-
-  fetch.mock.mockImplementation(async () => Response.json({ detail: 'unknown voice' }, { status: 400 }))
-  await assert.rejects(api.ttsNarration('hello', 'unknown', 1, signal), /unknown voice/)
-  assert.equal(fetch.mock.callCount(), 3)
+test('no automatic retry after overload or gateway errors', async context => {
+  const fetch = context.mock.method(globalThis,'fetch')
+  for (const status of [429,502,503,409]) {
+    fetch.mock.mockImplementation(async () => Response.json({detail:'busy'}, {status}))
+    await assert.rejects(api.ttsNarration('hello','voice',1,new AbortController().signal), /busy/)
+  }
+  assert.equal(fetch.mock.callCount(),4)
 })
 
 test('warmup, playback and restart reuse synthesis; voices have separate audio', async () => {
@@ -204,7 +197,7 @@ test('a short opening chunk preserves all text and selected word offsets', () =>
 test('local WAV narration preserves audio MIME type rather than treating it as MP3', async () => {
   const local = { ...narration('wave'), mime_type: 'audio/wav' }
   const buffer = new NarrationBuffer(async () => local)
-  const audio = await buffer.load('wave', 'piper-auto')
+  const audio = await buffer.load('wave', 'anna')
   assert.equal(audio.blob.type, 'audio/wav')
   assert.equal(await audio.blob.text(), 'wave')
 })
@@ -212,14 +205,14 @@ test('local WAV narration preserves audio MIME type rather than treating it as M
 test('warm next-chapter audio is reused after navigation, without a second synthesis', async () => {
   const calls = []
   const buffer = new NarrationBuffer(async (text) => { calls.push(text); return narration(text) })
-  const load = (chunk) => buffer.load(chunk.text, 'piper-auto')
+  const load = (chunk) => buffer.load(chunk.text, 'anna')
   const signal = new AbortController().signal
   const pages = [['page 1 fragment 1', 'page 1 fragment 2'], ['page 2 fragment 1', 'page 2 fragment 2']]
   const visited = []
   for (const [pageIndex, page] of pages.entries()) {
     const chunks = page.map((text) => ({ text, words: [] }))
     for await (const { chunk } of bufferedSpeech(chunks, load, signal)) {
-      if (pageIndex === 0) await buffer.load(pages[1][0], 'piper-auto')
+      if (pageIndex === 0) await buffer.load(pages[1][0], 'anna')
       visited.push(chunk.text)
     }
   }
